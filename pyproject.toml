@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "layerdistill-kit"
+version = "0.1.0"
+description = "DistillKit-style attention->Mamba layer distillation for open-source 1-4B causal LMs"
+requires-python = ">=3.9"
+dependencies = ["torch>=2.1", "transformers>=4.51", "accelerate", "huggingface_hub", "safetensors", "pyyaml"]
+[project.optional-dependencies]
+text = ["datasets"]
+test = ["pytest"]
+[project.scripts]
+ldkit = "ldkit.cli:main"
+[tool.setuptools]
+packages = ["ldkit"]

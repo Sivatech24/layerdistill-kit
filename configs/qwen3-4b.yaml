@@ -1,0 +1,9 @@
+# Needs >= 16 GB VRAM (8 GB of bf16 weights alone fill an 8 GB card).
+# Real run (Kaggle T4 / any CUDA GPU with >= 8 GB, or CPU with patience). Needs internet for the model + dataset.
+model: {name: Qwen/Qwen3-4B, device: auto, dtype: bfloat16}   # float32 student math; use bfloat16 on Ampere+ to save memory
+data: {source: hf, dataset: wikitext, dataset_config: wikitext-2-raw-v1, split: train, text_field: text, n_train: 256, n_eval: 32}
+distill: {steps: 500, batch_size: 2, seq_len: 256, lr: 1.0e-3}
+student: {d_state: 16, expand: 1, checkpoint: true}
+sweep: {layers: [6, 18, 30], combos: [[6, 18], [6, 18, 30]]}
+eval: {seq_len: 256, latency_lens: [256, 1024], batch_size: 2}
+output: {dir: runs/qwen3-4b}

@@ -1,0 +1,12 @@
+Metadata-Version: 2.4
+Name: layerdistill-kit
+Version: 0.1.0
+Summary: DistillKit-style attention->Mamba layer distillation for open-source 1-4B causal LMs
+Requires-Python: >=3.9
+Requires-Dist: torch>=2.1
+Requires-Dist: transformers>=4.45
+Requires-Dist: pyyaml
+Provides-Extra: text
+Requires-Dist: datasets; extra == "text"
+Provides-Extra: test
+Requires-Dist: pytest; extra == "test"

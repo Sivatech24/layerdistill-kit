@@ -1,0 +1,19 @@
+# Power cut / reboot recovery: systemd starts this at boot and the session resumes from its last checkpoint.
+# sudo cp deploy/ldkit-resume.service /etc/systemd/system/ && edit paths/user, then:
+# sudo systemctl enable --now ldkit-resume
+[Unit]
+Description=ldkit training session (auto-resume)
+After=network-online.target
+
+[Service]
+User=YOURUSER
+WorkingDirectory=/path/to/project
+ExecStart=/path/to/venv/bin/ldkit train /path/to/runs/my-session
+Restart=on-failure
+RestartSec=10
+# SIGTERM at shutdown => the trainer finishes the step, saves a checkpoint, exits
+KillSignal=SIGTERM
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target
