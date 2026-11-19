@@ -223,3 +223,18 @@ def test_low_ram_stops_cleanly_before_the_machine_freezes(tmp_path, monkeypatch)
     assert run_inproc(s, monkeypatch) == 76
     st = s.read_state()
     assert st["status"] == "stopped" and st["reason"] == "low_memory" and st["last_ckpt"] == st["step_live"] > 0
+
+
+def test_setup_failure_is_not_retried(tmp_path):
+    """Regression (real log): a bad dataset made the supervisor reload the model 10 times. Deterministic setup errors must stop at once."""
+    s = make(tmp_path, **{"data.source": "file", "data.path": str(tmp_path / "missing.txt"), "model.name": "tiny"})
+    assert supervise(s.path) == 78
+    assert events(s, "worker_exit") == [] and s.read_state()["status"] == "failed"
+    assert s.read_state()["reason"]  # tokenizer or file error, whichever is hit first
+
+
+def test_legacy_wikitext_name_is_mapped_and_export_without_training_is_clear(tmp_path):
+    from ldkit.data import LEGACY_DATASETS
+    assert LEGACY_DATASETS["wikitext"] == "Salesforce/wikitext"
+    s = make(tmp_path)
+    assert main(["export", s.path, str(tmp_path / "x.pt")]) == 1

@@ -20,7 +20,7 @@ from .distill import layer_loss
 from .errors import DistillError, LDKitError, explain
 from .faults import Injector
 from .modelio import load_model
-from .session import (EXIT_DIVERGED, EXIT_GPU, EXIT_INTERRUPT, EXIT_IO, EXIT_MEMORY, EXIT_OK, EXIT_SOFTWARE)
+from .session import (EXIT_DIVERGED, EXIT_GPU, EXIT_INTERRUPT, EXIT_IO, EXIT_MEMORY, EXIT_OK, EXIT_SETUP, EXIT_SOFTWARE)
 from .student import build_student
 
 
@@ -72,6 +72,7 @@ class Trainer:
         self.t_start = time.time()
         self._hb = 0.0
         self._perm = {}
+        self.phase = "setup"
 
     # ---- setup ------------------------------------------------------------------------------------------------
     def _signals(self):
@@ -90,6 +91,12 @@ class Trainer:
 
     def setup(self):
         c, t = self.cfg, self.cfg["train"]
+        pre = None
+        if c["data"]["source"] != "random":
+            v = memory.vocab_size(c["model"])
+            if v:  # fail on a bad dataset/tokenizer in seconds, before loading gigabytes of weights
+                self.log.info("preparing data (%s)", c["data"]["dataset"] or c["data"]["path"])
+                pre = datamod.build(c, v, t["seq_len"])
         self.model, self.device = load_model(c["model"], out=self.log.info)
         if self.device.startswith("cuda"):
             free, total = memory.vram_free(self.device)
@@ -110,7 +117,7 @@ class Trainer:
             g = torch.Generator().manual_seed(t["seed"] + 999)
             self.eval_tokens = torch.randint(0, self.vocab, (c["data"]["n_eval"], t["seq_len"]), generator=g)
         else:
-            self.train_tokens, self.eval_tokens = datamod.build(c, self.vocab, t["seq_len"])
+            self.train_tokens, self.eval_tokens = pre or datamod.build(c, self.vocab, t["seq_len"])
         self.meta = {"layers": self.layers, "d_model": self.d_model, "student": {k: c["student"][k] for k in
                      ("d_state", "d_conv", "expand", "dt_rank", "chunk", "custom")}}
         self.csv = open(self.sess.f_metrics, "a", newline="")
@@ -368,6 +375,7 @@ class Trainer:
             self._signals()
             self.setup()
             self.resume_or_init()
+            self.phase = "train"
             self.sess.update_state(status="running", reason="", pid=os.getpid(), device=self.device, started=time.time())
             self.sess.journal("start", step=self.step, device=self.device, layers=self.layers)
             self.log.info("training layers %s on %s from step %d (bs=%d lr=%.2e)", self.layers, self.device, self.step, self.bs, self.lr)
@@ -412,7 +420,7 @@ class Trainer:
             code, reason = EXIT_IO, str(e)
             self.sess.update_state(status="paused", reason=reason)
         except LDKitError as e:
-            code, reason = EXIT_SOFTWARE, str(e)
+            code, reason = (EXIT_SETUP if self.phase == "setup" else EXIT_SOFTWARE), str(e)
             self.sess.update_state(status="failed", reason=reason)
             self.log.error("%s%s", e, ("\nhint: " + e.hint) if e.hint else "")
         except BaseException as e:

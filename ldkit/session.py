@@ -25,8 +25,9 @@ except ImportError:  # Windows: no lock, single-writer is then the user's respon
 from . import ckpt
 from .errors import LDKitError
 
-EXIT_OK, EXIT_CONFIG, EXIT_DIVERGED, EXIT_SOFTWARE, EXIT_IO, EXIT_GPU, EXIT_MEMORY, EXIT_INTERRUPT = 0, 2, 65, 70, 74, 75, 76, 130
-NO_RESTART = (EXIT_OK, EXIT_CONFIG, EXIT_DIVERGED, EXIT_MEMORY, EXIT_INTERRUPT)
+EXIT_OK, EXIT_CONFIG, EXIT_DIVERGED, EXIT_SOFTWARE, EXIT_IO, EXIT_GPU, EXIT_MEMORY, EXIT_SETUP, EXIT_INTERRUPT = 0, 2, 65, 70, 74, 75, 76, 78, 130
+# EXIT_SETUP: model/data/config could not be prepared. Retrying cannot help, so the supervisor must not retry.
+NO_RESTART = (EXIT_OK, EXIT_CONFIG, EXIT_DIVERGED, EXIT_MEMORY, EXIT_SETUP, EXIT_INTERRUPT)
 
 
 class SessionError(LDKitError):

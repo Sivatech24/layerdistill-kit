@@ -60,6 +60,20 @@ def meta_model(mcfg):
     return model
 
 
+def vocab_size(mcfg):
+    """Vocabulary size without loading weights (None if it cannot be known before building the model)."""
+    name = str(mcfg["name"])
+    if name == "tiny":
+        return mcfg["tiny"]["vocab"]
+    if name.startswith("py:"):
+        return None
+    from transformers import AutoConfig
+    try:
+        return AutoConfig.from_pretrained(name, trust_remote_code=mcfg.get("trust_remote_code", False)).vocab_size
+    except Exception:
+        return None
+
+
 def n_params(model):
     return sum(p.numel() for p in model.parameters())
 

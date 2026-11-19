@@ -13,6 +13,9 @@ def _tokenizer(model_name):
                         hint="Text data needs the model's tokenizer; use data.source: random for the tiny model.")
 
 
+LEGACY_DATASETS = {"wikitext": "Salesforce/wikitext"}  # canonical (namespace-less) ids were removed from the hub
+
+
 def _chunk(ids, seq_len, n):
     ids = torch.tensor(ids, dtype=torch.long)
     k = len(ids) // seq_len
@@ -39,7 +42,8 @@ def build(cfg, vocab_size, seq_len):
         else:
             try:
                 from datasets import load_dataset
-                ds = load_dataset(dc["dataset"], dc.get("dataset_config"), split=dc["split"], streaming=True)  # never materialises the dataset
+                name = LEGACY_DATASETS.get(dc["dataset"], dc["dataset"])
+                ds = load_dataset(name, dc.get("dataset_config"), split=dc["split"], streaming=True)  # never materialises the dataset
                 parts, size = [], 0
                 for r in ds:
                     t = r[dc["text_field"]]
@@ -50,7 +54,8 @@ def build(cfg, vocab_size, seq_len):
                 text = "\n\n".join(parts)
             except Exception as e:
                 raise DataError("cannot load dataset %s: %s" % (dc["dataset"], e),
-                                hint="pip install datasets; check the name/split/text_field.")
+                                hint="Dataset ids are namespace/name (e.g. Salesforce/wikitext). Also check data.dataset_config, split, text_field, "
+                                     "and `pip install datasets`. To avoid the network: data.source: file with data.path.")
         data = _chunk(tok(text)["input_ids"], seq_len, n)
     if int(data.max()) >= vocab_size:
         raise DataError("token id %d >= model vocab %d" % (int(data.max()), vocab_size))
