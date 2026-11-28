@@ -7,7 +7,7 @@ import tempfile
 
 import torch
 
-from . import ckpt
+from . import backends, ckpt
 from .adapters import HybridController
 from .errors import LDKitError
 from .student import build_student
@@ -39,12 +39,14 @@ def inspect_model(mcfg, out=print):
     ram = memory.ram_available()
     out("this machine   : RAM available %s" % ("%.1f GiB" % (ram / memory.GIB) if ram else "unknown"))
     gpu = None
-    if torch.cuda.is_available():
-        free, total = torch.cuda.mem_get_info()
-        gpu = free
-        out("                  GPU %s, VRAM free %.1f / %.1f GiB" % (torch.cuda.get_device_name(0), free / memory.GIB, total / memory.GIB))
+    dev = backends.resolve("auto")
+    if backends.is_gpu(dev):
+        mi = backends.mem_info(dev)
+        out("                  %s (%s)%s" % (backends.device_name(dev), backends.kind_of(dev),
+                                           ", memory free %.1f / %.1f GiB" % (mi[0] / memory.GIB, mi[1] / memory.GIB) if mi else ""))
+        gpu = mi[0] if mi else None
     else:
-        out("                  no CUDA GPU detected")
+        out("                  no GPU detected (CPU only)")
     for dt in ("bfloat16", "float32"):
         w = n * memory.ITEMSIZE[dt]
         verdict = []
@@ -56,6 +58,21 @@ def inspect_model(mcfg, out=print):
     return ctrl.n_layers, c.hidden_size
 
 
+def devices(out=print):
+    """List every usable accelerator and what `auto` would pick."""
+    bi = backends.build_info()
+    out("PyTorch %s  (CUDA build: %s, ROCm/HIP build: %s)" % (bi["torch"], bi["cuda"] or "no", bi["hip"] or "no"))
+    rows = backends.describe_all()
+    pick = backends.resolve("auto")
+    for r in rows:
+        mem = "%.1f GiB (%.1f free)" % (r["total_gib"], r["free_gib"]) if r["total_gib"] else "-"
+        out("  %-8s %-6s %-34s mem %-20s bf16 %-3s%s" % (r["device"], r["kind"], r["name"][:34], mem, "yes" if r["bf16"] else "no",
+                                                    "   <- auto" if r["device"] == pick or (pick in ("cuda", "xpu") and r["device"] == pick + ":0") else ""))
+    if rows[0]["kind"] == "cpu":
+        out("  no GPU found. NVIDIA/AMD need a matching PyTorch build (CUDA/ROCm); Intel needs the XPU build + oneAPI runtime.")
+    return rows
+
+
 def doctor(out=print):
     out("python %s on %s" % (platform.python_version(), platform.platform()))
     out("torch %s" % torch.__version__)
@@ -64,19 +81,21 @@ def doctor(out=print):
         out("transformers %s" % transformers.__version__)
     except ImportError:
         out("transformers: MISSING (pip install transformers)")
-    if torch.cuda.is_available():
-        for i in range(torch.cuda.device_count()):
-            p = torch.cuda.get_device_properties(i)
-            out("cuda:%d %s  sm_%d%d  %.1f GiB" % (i, p.name, p.major, p.minor, p.total_memory / 2**30))
-        out("CUDA runtime %s, bf16 %s" % (torch.version.cuda, torch.cuda.is_bf16_supported()))
-    else:
-        out("CUDA: not available (CPU only). Training works but is slower.")
+    devices(out)
     try:
         import mamba_ssm  # noqa: F401
         out("mamba_ssm: present (fused scan used automatically after a numerical self-check)")
     except Exception:
         out("mamba_ssm: absent (portable PyTorch scan is used)")
-    out("nvcc: %s" % (shutil.which("nvcc") or "not found"))
+    for mod, why in (("accelerate", "loads weights straight onto the GPU"), ("datasets", "needed for data.source: hf"),
+                     ("safetensors", "export")):
+        try:
+            __import__(mod)
+            out("%s: present" % mod)
+        except ImportError:
+            out("%s: MISSING (%s)  pip install %s" % (mod, why, mod))
+    out("toolchains (informational; training itself needs none): %s" % (", ".join(
+        "%s=%s" % (t, "yes" if shutil.which(t) else "no") for t in ("nvcc", "hipcc", "icpx", "sycl-ls")) ))
     d = tempfile.mkdtemp()
     try:
         ckpt.save(os.path.join(d, "t.ldck"), {"x": torch.ones(3)})

@@ -1,16 +1,38 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
+
 [project]
 name = "layerdistill-kit"
-version = "0.1.0"
-description = "DistillKit-style attention->Mamba layer distillation for open-source 1-4B causal LMs"
+dynamic = ["version"]
+description = "Distil attention layers of open LLMs into Mamba (SSM) layers: crash-safe CLI trainer for NVIDIA, AMD, Intel and Apple GPUs"
+readme = "README.md"
 requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "SIVA"}]
+keywords = ["llm", "distillation", "mamba", "ssm", "hybrid", "pytorch", "rocm", "xpu", "cuda"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = ["torch>=2.1", "transformers>=4.51", "accelerate", "huggingface_hub", "safetensors", "pyyaml"]
+
 [project.optional-dependencies]
-text = ["datasets"]
-test = ["pytest"]
+data = ["datasets"]
+dev = ["pytest", "pyflakes", "build", "twine"]
+
 [project.scripts]
 ldkit = "ldkit.cli:main"
+
 [tool.setuptools]
-packages = ["ldkit"]
+packages = ["ldkit", "ldkit.configs"]
+
+[tool.setuptools.dynamic]
+version = {attr = "ldkit.__version__"}
+
+[tool.setuptools.package-data]
+ldkit = ["configs/*.yaml"]

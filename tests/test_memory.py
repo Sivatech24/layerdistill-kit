@@ -25,6 +25,17 @@ def local_model(tmp_path_factory):
     return d
 
 
+@pytest.fixture(scope="module")
+def big_model(tmp_path_factory):
+    """~170M parameters (680 MB as fp32): large enough that loading weights dominates the process's peak memory."""
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    d = str(tmp_path_factory.mktemp("big") / "m")
+    c = Qwen3Config(vocab_size=32000, hidden_size=1024, intermediate_size=3072, num_hidden_layers=8,
+                    num_attention_heads=16, num_key_value_heads=8, head_dim=64)
+    Qwen3ForCausalLM(c).to(torch.bfloat16).save_pretrained(d)
+    return d
+
+
 def mcfg(name, **kw):
     m = _merge(DEFAULTS, {})["model"]
     m.update(name=name, device="cpu", **kw)
@@ -36,14 +47,14 @@ def test_meta_model_has_no_weights(local_model):
     assert all(p.is_meta for p in m.parameters()) and memory.n_params(m) > 1e6
 
 
-def test_inspect_peak_ram_does_not_scale_with_weights(local_model):
+def test_inspect_peak_ram_does_not_scale_with_weights(big_model):
     code = ("import resource,sys;from ldkit.tools import inspect_model;from ldkit.config import DEFAULTS,_merge;"
             "m=_merge(DEFAULTS,{})['model'];m.update(name=sys.argv[1],device='cpu');inspect_model(m,out=lambda s:None);"
             "print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss//1024)")
-    inspect_rss = int(subprocess.check_output([sys.executable, "-c", code, local_model], env=dict(os.environ, PYTHONPATH=ROOT)))
+    inspect_rss = int(subprocess.check_output([sys.executable, "-c", code, big_model], env=dict(os.environ, PYTHONPATH=ROOT)))
     code2 = code.replace("inspect_model(m,out=lambda s:None)", "from ldkit.modelio import load_model;load_model(m)")
-    load_rss = int(subprocess.check_output([sys.executable, "-c", code2, local_model], env=dict(os.environ, PYTHONPATH=ROOT)))
-    assert inspect_rss < load_rss  # inspecting is strictly cheaper than loading
+    load_rss = int(subprocess.check_output([sys.executable, "-c", code2, big_model], env=dict(os.environ, PYTHONPATH=ROOT)))
+    assert load_rss - inspect_rss > 150, (inspect_rss, load_rss)  # MB: loading the weights costs real memory, inspecting does not
 
 
 def test_dtype_auto_and_bf16_load_keeps_half_precision(local_model):

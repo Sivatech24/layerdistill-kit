@@ -6,7 +6,7 @@ from .errors import ConfigError
 
 DEFAULTS = {
     "model": {"name": "tiny", "device": "auto", "dtype": "auto", "layers_path": None, "attn_attr": None,
-              "trust_remote_code": False, "tiny": {"hidden": 64, "layers": 4, "heads": 4, "vocab": 256}},
+              "trust_remote_code": False, "tokenizer": None, "tiny": {"hidden": 64, "layers": 4, "heads": 4, "vocab": 256}},
     "student": {"d_state": 16, "d_conv": 4, "expand": 1, "checkpoint": True, "dt_rank": None, "chunk": 8,
                 "custom": None},
     "data": {"source": "random", "path": None, "dataset": None, "dataset_config": None, "split": "train", "text_field": "text",
@@ -20,7 +20,7 @@ DEFAULTS = {
               "plateau_patience": 5, "plateau_factor": 0.5, "min_lr": 1e-6},
     "stop": {"max_steps": 1000, "max_minutes": None, "target_val_loss": None, "patience_evals": 20},
     "session": {"name": "session", "root": "runs", "ckpt_every": 50, "keep": 5, "eval_every": 25,
-                "log_level": "INFO", "verify_after_write": True, "n_eval_batches": 2, "min_free_ram_mb": 300},
+                "log_level": "INFO", "verify_after_write": True, "n_eval_batches": 8, "min_free_ram_mb": 300},
     "recovery": {"max_nan_retries": 5, "lr_backoff": 0.5, "max_restarts": 10, "restart_delay": 2.0,
                  "fallback_device": "cpu"},
     "debug": {"inject": []},
@@ -50,7 +50,7 @@ def load_config(path=None, overrides=None):
             with open(path) as f:
                 data = yaml.safe_load(f) or {}
         except FileNotFoundError:
-            raise ConfigError("config file not found: %s" % path, hint="Check the path; examples are in configs/.")
+            raise ConfigError("config file not found: %s" % path, hint="Check the path. Bundled examples: `ldkit example`.")
         except Exception as e:  # yaml.YAMLError or OSError
             raise ConfigError("cannot parse %s: %s" % (path, e), hint="Validate the YAML syntax (indentation, colons).")
     cfg = _merge(DEFAULTS, data)

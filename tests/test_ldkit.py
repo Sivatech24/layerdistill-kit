@@ -1,3 +1,4 @@
+import os
 import pytest
 import torch
 
@@ -127,3 +128,19 @@ def test_training_a_wide_student_stays_finite():
         assert torch.isfinite(torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0))
         opt.step()
     assert loss < 0.2
+
+
+def test_compare_prompts(tmp_path):
+    import yaml, subprocess, sys, json, glob
+    cfg = {"model": {"name": "tiny"}, "train": {"layers": [0, 2], "batch_size": 4, "seq_len": 32, "lr": 0.003},
+           "stop": {"max_steps": 20}, "session": {"name": "c", "root": str(tmp_path), "ckpt_every": 10, "eval_every": 10, "log_level": "ERROR"}}
+    p = tmp_path / "c.yaml"
+    p.write_text(yaml.safe_dump(cfg))
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    subprocess.run([sys.executable, "-m", "ldkit", "train", str(p), "--no-supervise"], check=True, capture_output=True, env=env)
+    r = subprocess.run([sys.executable, "-m", "ldkit", "compare", str(tmp_path / "c"), "-p", "hello", "--max-new-tokens", "6", "--each"],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    j = json.load(open(glob.glob(str(tmp_path / "c" / "compare" / "*.json"))[0]))
+    assert len(j["variants"]) == 3 and len(j["prompts"][0]["teacher"]["tokens"]) == 6
+    assert glob.glob(str(tmp_path / "c" / "compare" / "*.html"))

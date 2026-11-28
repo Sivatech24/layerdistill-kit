@@ -1,0 +1,4 @@
+include LICENSE README.md
+recursive-include ldkit/configs *.yaml
+recursive-include deploy *
+recursive-include tests *.py

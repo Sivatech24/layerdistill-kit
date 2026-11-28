@@ -51,7 +51,19 @@ def cmd_new(a):
     return 0
 
 
+def _log_env(a):
+    if getattr(a, "log_level", None):
+        os.environ["LDKIT_LOG_LEVEL"] = a.log_level
+    if getattr(a, "json_logs", False):
+        os.environ["LDKIT_LOG_FORMAT"] = "json"
+    if getattr(a, "no_color", False):
+        os.environ["NO_COLOR"] = "1"
+    if getattr(a, "quiet", False):
+        os.environ["LDKIT_LOG_LEVEL"] = "WARNING"
+
+
 def cmd_train(a):
+    _log_env(a)
     t = a.target
     if os.path.isfile(os.path.join(t, "session.json")):
         sess = Session.open(t)
@@ -177,6 +189,78 @@ def cmd_download(a):
     return 0
 
 
+def cmd_logs(a):
+    from . import logview
+    s = Session.open(a.session)
+    logview.show(s, a.level, a.tail, a.grep, a.errors, a.json)
+    if a.follow:
+        logview.follow(s, a.level)
+    return 0
+
+
+def cmd_diagnose(a):
+    from . import diagnose
+    print(diagnose.format_findings(diagnose.diagnose(Session.open(a.session))))
+    return 0
+
+
+def cmd_bundle(a):
+    from .bundle import make_bundle
+    p = make_bundle(Session.open(a.session), a.out)
+    print("wrote %s  (config, state, journal, logs, environment; no weights or checkpoints)" % p)
+    return 0
+
+
+def cmd_report(a):
+    from .report import write_session_report
+    s = Session.open(a.session)
+    print("wrote %s" % write_session_report(s, a.out or os.path.join(s.path, "report.html")))
+    return 0
+
+
+def cmd_example(a):
+    import importlib.resources as ir
+    root = ir.files("ldkit").joinpath("configs")
+    names = sorted(p.name[:-5] for p in root.iterdir() if p.name.endswith(".yaml"))
+    if not a.name:
+        print("bundled example configs:\n  " + "\n  ".join(names) + "\nshow one:  ldkit example <name> [-o my.yaml]")
+        return 0
+    if a.name not in names:
+        raise ConfigError("no example named '%s'" % a.name, hint="Available: " + ", ".join(names))
+    text = root.joinpath(a.name + ".yaml").read_text()
+    if a.out:
+        if os.path.exists(a.out):
+            raise ConfigError("%s already exists" % a.out, hint="Choose another -o path.")
+        open(a.out, "w").write(text)
+        print("wrote %s" % a.out)
+    else:
+        print(text)
+    return 0
+
+
+def cmd_compare(a):
+    from . import compare
+    sess = Session.open(a.session)
+    prompts = list(a.prompt or [])
+    if a.prompts_file:
+        try:
+            raw = open(a.prompts_file, encoding="utf-8").read()
+        except OSError as e:
+            raise ConfigError("cannot read %s: %s" % (a.prompts_file, e))
+        prompts += [p.strip("\n") for p in raw.split("\n\n") if p.strip()]  # blank-line separated, so prompts may be multi-line
+    layers = [int(x) for x in a.layers.replace(",", " ").split()] if a.layers else None
+    res = compare.run_compare(sess, prompts or None, a.which, layers, a.each, a.max_new_tokens, a.chat)
+    jp, hp = compare.save(sess, res, compare.load_tokenizer(sess.read_config()), a.out)
+    print("\nsaved %s\n      %s" % (jp, hp))
+    return 0
+
+
+def cmd_devices(a):
+    from .tools import devices
+    devices()
+    return 0
+
+
 def cmd_inspect(a):
     from .tools import inspect_model
     m = _merge(DEFAULTS, {})["model"]
@@ -205,6 +289,10 @@ def build_parser():
     p.add_argument("target", help="session folder, or a YAML config to create one")
     p.add_argument("--device")
     p.add_argument("--no-supervise", action="store_true", help="run in this process (no auto-restart)")
+    p.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), help="console + file verbosity")
+    p.add_argument("--quiet", "-q", action="store_true", help="warnings and errors only")
+    p.add_argument("--json-logs", action="store_true", help="console emits JSON lines (for systemd/log shippers)")
+    p.add_argument("--no-color", action="store_true")
     p.add_argument("--set", action="append", default=[])
     p = add("worker", cmd_worker, "internal: the supervised training process")
     p.add_argument("session")
@@ -230,6 +318,36 @@ def build_parser():
     p.add_argument("session")
     p.add_argument("out")
     p.add_argument("--which", choices=("best", "latest"), default="best")
+    p = add("logs", cmd_logs, "show/filter/follow a session's logs (--errors for warnings+tracebacks)")
+    p.add_argument("session")
+    p.add_argument("--level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
+    p.add_argument("-n", "--tail", type=int, default=50)
+    p.add_argument("-f", "--follow", action="store_true")
+    p.add_argument("--grep")
+    p.add_argument("--errors", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p = add("diagnose", cmd_diagnose, "explain what went wrong / what to tune, with the command to run next")
+    p.add_argument("session")
+    p = add("bundle", cmd_bundle, "zip config+state+journal+logs+environment for a bug report (no weights)")
+    p.add_argument("session")
+    p.add_argument("-o", "--out")
+    p = add("report", cmd_report, "HTML report: loss curves, findings, recent events")
+    p.add_argument("session")
+    p.add_argument("-o", "--out")
+    p = add("example", cmd_example, "list/print/copy the bundled example configs")
+    p.add_argument("name", nargs="?")
+    p.add_argument("-o", "--out")
+    p = add("compare", cmd_compare, "run teacher and converted model on the same prompts and measure how closely they agree")
+    p.add_argument("session")
+    p.add_argument("--prompt", "-p", action="append", help="a prompt (repeatable); default: built-in set incl. a recall probe")
+    p.add_argument("--prompts-file", help="text file, prompts separated by blank lines")
+    p.add_argument("--max-new-tokens", type=int, default=48)
+    p.add_argument("--which", choices=("best", "latest"), default="best")
+    p.add_argument("--layers", help="only swap these trained layers, e.g. 8 or 8,20")
+    p.add_argument("--each", action="store_true", help="also test every converted layer on its own")
+    p.add_argument("--chat", action="store_true", help="wrap prompts in the model's chat template (non-thinking)")
+    p.add_argument("-o", "--out", help="HTML report path")
+    add("devices", cmd_devices, "list usable accelerators (NVIDIA / AMD ROCm / Intel XPU / Apple MPS) and what auto picks")
     add("doctor", cmd_doctor, "check CUDA, dependencies, disk and atomic-write support")
     p = add("download", cmd_download, "download a model to a local folder (resumable), then train from that folder")
     p.add_argument("repo", help="e.g. Qwen/Qwen3-1.7B")

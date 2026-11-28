@@ -1,0 +1,12 @@
+# Tuned for 8 GB RAM + RTX 3050 8 GB VRAM. Steps:
+#   ldkit download Qwen/Qwen3-1.7B --dir models        (once; ~4 GB on disk, resumable)
+#   ldkit inspect models/Qwen3-1.7B                    (no weights loaded; shows fit verdict)
+#   ldkit train configs/rtx3050-8gb.yaml
+# Teacher weights go disk -> GPU in bf16 (~4 GB VRAM). Nothing large is held in CPU RAM.
+model: {name: models/Qwen3-1.7B, device: cuda, dtype: bfloat16}
+student: {d_state: 16, d_conv: 4, expand: 1, chunk: 4, checkpoint: true}   # chunk 4 + checkpoint: lowest VRAM (~1.5 GB per student step at d=2048)
+data: {source: hf, dataset: Salesforce/wikitext, dataset_config: wikitext-2-raw-v1, split: train, text_field: text, n_train: 600, n_eval: 16}
+train: {layers: [8, 20], batch_size: 2, seq_len: 128, lr: 1.0e-3, warmup: 50, amp: none, reuse: 1}
+stop: {max_steps: 20000, patience_evals: 40}
+session: {name: qwen3-1.7b-rtx3050, root: runs, ckpt_every: 100, eval_every: 50, keep: 4, min_free_ram_mb: 500}
+recovery: {max_restarts: 10, fallback_device: cpu}   # NOTE: a CPU fallback would need ~4 GB RAM; set to null to disable

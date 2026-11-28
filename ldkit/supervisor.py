@@ -12,6 +12,7 @@ from .session import EXIT_GPU, EXIT_INTERRUPT, NO_RESTART, Session
 def supervise(session_dir, device=None):
     sess = Session.open(session_dir)
     rc_cfg = sess.read_config()["recovery"]
+    log = sess.logger("INFO", files=False)  # console only: the worker owns the log files
     restarts, dev, stopping, child = 0, device, [False], [None]
 
     def forward(sig, _f):
@@ -32,12 +33,12 @@ def supervise(session_dir, device=None):
         sess.journal("worker_exit", code=rc, restarts=restarts)
         if restarts > rc_cfg["max_restarts"]:
             sess.journal("supervisor_giving_up", restarts=restarts)
-            print("giving up after %d restarts (last exit code %d). See `ldkit status %s`" % (restarts - 1, rc, sess.path), file=sys.stderr)
+            log.error("giving up after %d restarts (last exit code %d). Run: ldkit diagnose %s", restarts - 1, rc, sess.path)
             return rc
         if rc == EXIT_GPU and rc_cfg["fallback_device"]:
             dev = rc_cfg["fallback_device"]
             sess.journal("device_fallback", device=dev)
-            print("GPU fault: restarting on %s from the last checkpoint" % dev, file=sys.stderr)
+            log.warning("GPU fault: restarting on %s from the last checkpoint", dev)
         else:
-            print("worker exited with code %d: restarting (%d/%d)" % (rc, restarts, rc_cfg["max_restarts"]), file=sys.stderr)
+            log.warning("worker exited with code %d: restarting (%d/%d)", rc, restarts, rc_cfg["max_restarts"])
         time.sleep(min(rc_cfg["restart_delay"] * restarts, 60))

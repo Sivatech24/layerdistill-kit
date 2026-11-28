@@ -4,6 +4,7 @@ import time
 import torch
 import torch.nn.functional as F
 
+from . import backends
 from .errors import EvalError
 
 
@@ -33,13 +34,11 @@ def compare(model, eval_ids, ref_logits, bs, device):
 def latency_ms(model, device, vocab, length, reps=3):
     ids = torch.randint(0, vocab, (1, length), device=device)
     model(input_ids=ids, use_cache=False)
-    if device.startswith("cuda"):
-        torch.cuda.synchronize()
+    backends.synchronize(device)
     t = time.perf_counter()
     for _ in range(reps):
         model(input_ids=ids, use_cache=False)
-    if device.startswith("cuda"):
-        torch.cuda.synchronize()
+    backends.synchronize(device)
     return (time.perf_counter() - t) / reps * 1000
 
 

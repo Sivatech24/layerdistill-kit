@@ -6,6 +6,7 @@ straight onto the GPU (device_map) so they never sit fully in CPU RAM.
 """
 import torch
 
+from . import backends
 from .errors import ModelLoadError
 
 GIB = 2 ** 30
@@ -29,10 +30,8 @@ def ram_available():
 
 
 def vram_free(device):
-    if not str(device).startswith("cuda"):
-        return None
-    free, total = torch.cuda.mem_get_info(torch.device(device))
-    return free, total
+    """(free, total) bytes of accelerator memory, or None (cpu, or a backend that cannot report it)."""
+    return backends.mem_info(device) if backends.is_gpu(device) else None
 
 
 def resolve_dtype(name, device):
@@ -41,8 +40,8 @@ def resolve_dtype(name, device):
         if name not in ITEMSIZE:
             raise ModelLoadError("unknown dtype '%s'" % name, hint="Use auto, bfloat16, float16 or float32.")
         return name
-    if str(device).startswith("cuda"):
-        return "bfloat16" if torch.cuda.is_bf16_supported() else "float16"
+    if backends.is_gpu(device):
+        return "bfloat16" if backends.bf16_supported(device) else "float16"
     return "float32"
 
 
@@ -83,15 +82,18 @@ def check_fits(params, dtype, device, out=print, train_overhead_gib=1.0):
     wbytes = params * ITEMSIZE[dtype]
     ram = ram_available()
     notes = []
-    if str(device).startswith("cuda"):
-        free, total = vram_free(device)
+    if backends.is_gpu(device):
+        info = vram_free(device)
+        if info is None:  # backend cannot report free memory (e.g. some MPS/XPU builds): cannot pre-check, proceed
+            return ["cannot query free memory on %s; the OOM handler will lower the batch size if needed" % device]
+        free, total = info
         need = wbytes * 1.05 + train_overhead_gib * GIB
         if wbytes * 1.05 > free:
             raise ModelLoadError(
                 "model needs %.1f GiB of VRAM as %s but only %.1f GiB of %.1f GiB is free on %s"
                 % (wbytes / GIB, dtype, free / GIB, total / GIB, device),
-                hint="Close other GPU programs (`nvidia-smi`), pick a smaller model (Qwen3-1.7B or 0.6B on an 8 GB card), or "
-                     "use dtype bfloat16/float16 instead of float32. 4-bit loading is not implemented.")
+                hint="Close other GPU programs (`%s`), pick a smaller model (Qwen3-1.7B or 0.6B on an 8 GB card), or "
+                     "use dtype bfloat16/float16 instead of float32. 4-bit loading is not implemented." % backends.SMI[backends.kind_of(device)])
         if need > free:
             notes.append("weights fit (%.1f GiB) but only %.1f GiB headroom is left for activations: use train.batch_size 1-2, "
                          "short train.seq_len and student.checkpoint: true" % (wbytes / GIB, (free - wbytes) / GIB))
@@ -127,6 +129,6 @@ def load_weights(mcfg, dtype, device):
     except ImportError:
         have_acc = False
     if have_acc and device != "cpu":
-        return _from_pretrained(mcfg["name"], dtype, device_map={"": "cuda:0" if device == "cuda" else device}, **kw)
+        return _from_pretrained(mcfg["name"], dtype, device_map={"": backends.device_map_name(device)}, **kw)
     model = _from_pretrained(mcfg["name"], dtype, **kw)  # CPU path (or no accelerate): checked to fit by the caller
     return model.to(device)

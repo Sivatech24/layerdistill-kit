@@ -1,0 +1,9 @@
+# Needs >= 12 GB VRAM (6 GB bf16 weights + training headroom); will NOT fit an 8 GB card.
+# Real run (Kaggle T4 / any CUDA GPU with >= 8 GB, or CPU with patience). Needs internet for the model + dataset.
+model: {name: HuggingFaceTB/SmolLM3-3B, device: auto, dtype: float32}   # float32 student math; use bfloat16 on Ampere+ to save memory
+data: {source: hf, dataset: Salesforce/wikitext, dataset_config: wikitext-2-raw-v1, split: train, text_field: text, n_train: 256, n_eval: 32}
+distill: {steps: 500, batch_size: 2, seq_len: 256, lr: 1.0e-3}
+student: {d_state: 16, expand: 1, checkpoint: true}
+sweep: {layers: [4, 16, 28], combos: [[4, 16], [4, 16, 28]]}
+eval: {seq_len: 256, latency_lens: [256, 1024], batch_size: 2}
+output: {dir: runs/smollm3-3b}

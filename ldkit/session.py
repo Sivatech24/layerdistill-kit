@@ -133,23 +133,28 @@ class Session:
             pass
         return out[-last:] if last else out
 
-    def logger(self, level="INFO", console=True):
+    def logger(self, level="INFO", console=True, files=True, live=None):
+        """Three files + console. ldkit.log (readable), ldkit.jsonl (structured, for tools), errors.log (WARNING+ with
+        tracebacks, the first place to look). LDKIT_LOG_LEVEL / LDKIT_LOG_FORMAT=json override the config for one run."""
+        from . import ui
+        level = os.environ.get("LDKIT_LOG_LEVEL", level)
         lg = logging.getLogger("ldkit.%s" % self.path)
         lg.setLevel(getattr(logging, str(level).upper(), logging.INFO))
         lg.handlers.clear()
         lg.propagate = False
-        fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s")
-        try:
-            fh = logging.handlers.RotatingFileHandler(os.path.join(self.d_logs, "ldkit.log"), maxBytes=5_000_000,
-                                                      backupCount=5)
-            fh.setFormatter(fmt)
-            lg.addHandler(fh)
-        except OSError:
-            pass
+        human = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s")
+        if files:
+            for name, fmt, lvl in (("ldkit.log", human, logging.NOTSET), ("ldkit.jsonl", ui.JsonFormatter(), logging.NOTSET),
+                                   ("errors.log", human, logging.WARNING)):
+                try:
+                    fh = logging.handlers.RotatingFileHandler(os.path.join(self.d_logs, name), maxBytes=5_000_000, backupCount=5)
+                    fh.setFormatter(fmt)
+                    fh.setLevel(lvl)
+                    lg.addHandler(fh)
+                except OSError:
+                    pass  # unwritable log dir must not stop training; the journal and state still exist
         if console:
-            ch = logging.StreamHandler()
-            ch.setFormatter(fmt)
-            lg.addHandler(ch)
+            lg.addHandler(ui.ConsoleHandler(live, os.environ.get("LDKIT_LOG_FORMAT", "pretty")))
         return lg
 
     # ---- lock ------------------------------------------------------------------------------------------------

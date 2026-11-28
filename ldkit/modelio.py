@@ -4,17 +4,12 @@ import gc
 
 import torch
 
-from . import memory
+from . import backends, memory
 from .errors import ModelLoadError, explain
 
 
 def pick_device(name):
-    if name == "auto":
-        return "cuda" if torch.cuda.is_available() else "cpu"
-    if name.startswith("cuda") and not torch.cuda.is_available():
-        raise ModelLoadError("model.device=%s but CUDA is not available" % name,
-                             hint="Set model.device: cpu (or auto), or fix the driver (`nvidia-smi`).")
-    return name
+    return backends.resolve(name)
 
 
 def load_model(mcfg, out=print):

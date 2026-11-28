@@ -1,0 +1,5 @@
+# Runs anywhere in seconds, no download: random-weight 4-layer Qwen3-style model.
+model: {name: tiny}
+distill: {steps: 300}
+sweep: {layers: [0, 1, 2, 3], combos: [[0, 1], [0, 1, 2]]}
+output: {dir: runs/tiny_demo}

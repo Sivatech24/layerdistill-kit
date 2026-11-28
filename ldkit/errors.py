@@ -44,6 +44,10 @@ def explain(exc):
         return "The model is gated or private. Accept its license on the Hugging Face page and run `hf auth login`."
     if "connection" in msg or "resolve" in msg or "offline" in msg or "timed out" in msg:
         return "No route to huggingface.co. Check the network, or download the model first and set model.name to the local folder."
-    if "cuda" in msg and ("available" in msg or "driver" in msg):
-        return "CUDA is not usable. Set model.device: cpu, or fix the driver (`nvidia-smi`)."
+    if ("cuda" in msg or "hip" in msg or "xpu" in msg) and ("available" in msg or "driver" in msg):
+        return "The accelerator is not usable. Run `ldkit devices`; set model.device: cpu, or fix the driver."
     return None
+
+
+class BackendError(LDKitError):
+    """The requested accelerator (CUDA / ROCm / Intel XPU / MPS) cannot be used."""

@@ -14,10 +14,11 @@ import traceback
 
 import torch
 
-from . import ckpt, data as datamod, memory
+from . import backends, ckpt, data as datamod, memory
 from .adapters import HybridController, capture_many
 from .distill import layer_loss
 from .errors import DistillError, LDKitError, explain
+from . import ui
 from .faults import Injector
 from .modelio import load_model
 from .session import (EXIT_DIVERGED, EXIT_GPU, EXIT_INTERRUPT, EXIT_IO, EXIT_MEMORY, EXIT_OK, EXIT_SETUP, EXIT_SOFTWARE)
@@ -46,11 +47,14 @@ def classify(exc):
     if isinstance(exc, OSError) and getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT):
         return "disk"
     m = str(exc).lower()
-    oom = getattr(torch.cuda, "OutOfMemoryError", ())
-    if (oom and isinstance(exc, oom)) or "out of memory" in m:
+    oom = backends.oom_types()
+    if (oom and isinstance(exc, oom)) or "out of memory" in m or "out of device memory" in m:
         return "oom"
     if any(s in m for s in ("cuda error", "cublas", "cudnn", "illegal memory access", "device-side assert",
-                            "unspecified launch failure", "uncorrectable ecc", "cuda driver", "no cuda gpus")):
+                            "unspecified launch failure", "uncorrectable ecc", "cuda driver", "no cuda gpus",
+                            "hip error", "hipblas", "miopen", "hsa_status", "rocm",                  # AMD
+                            "level_zero", "level zero", "ur_result", "sycl", "dpc++", "xpu error",   # Intel / SYCL
+                            "mps backend", "metal")):                                                # Apple
         return "gpu"
     return "software"
 
@@ -61,7 +65,8 @@ class Trainer:
         self.cfg = sess.read_config()
         if device_override:
             self.cfg["model"] = dict(self.cfg["model"], device=device_override)
-        self.log = sess.logger(self.cfg["session"]["log_level"])
+        self.live = ui.LiveLine()
+        self.log = sess.logger(self.cfg["session"]["log_level"], live=self.live)
         self.stop_flag = None
         self.inj = Injector(self.cfg["debug"]["inject"], sess)
         self.step = self.samples = 0
@@ -73,6 +78,8 @@ class Trainer:
         self._hb = 0.0
         self._perm = {}
         self.phase = "setup"
+        self.start_step = self.last_eval_step = -1
+        self.last_val = {}
 
     # ---- setup ------------------------------------------------------------------------------------------------
     def _signals(self):
@@ -98,9 +105,9 @@ class Trainer:
                 self.log.info("preparing data (%s)", c["data"]["dataset"] or c["data"]["path"])
                 pre = datamod.build(c, v, t["seq_len"])
         self.model, self.device = load_model(c["model"], out=self.log.info)
-        if self.device.startswith("cuda"):
-            free, total = memory.vram_free(self.device)
-            self.log.info("teacher on %s: VRAM %.1f GiB free of %.1f GiB after load", self.device, free / memory.GIB, total / memory.GIB)
+        info = memory.vram_free(self.device)
+        self.log.info("teacher on %s (%s)%s", self.device, backends.device_name(self.device),
+                      ": accelerator memory %.1f GiB free of %.1f GiB after load" % (info[0] / memory.GIB, info[1] / memory.GIB) if info else "")
         self.ctrl = HybridController(self.model, c["model"]["layers_path"], c["model"]["attn_attr"])
         self.layers = sorted(set(t["layers"]))
         for l in self.layers:
@@ -182,7 +189,7 @@ class Trainer:
     def _forward_loss(self, l, x):
         t = self.cfg["train"]
         if t["amp"] == "bf16":
-            with torch.autocast(self.device.split(":")[0], dtype=torch.bfloat16):
+            with torch.autocast(backends.torch_type(self.device), dtype=torch.bfloat16):
                 return self.students[l](x)
         return self.students[l](x)
 
@@ -236,6 +243,13 @@ class Trainer:
                 tot[l] += float(layer_loss(self.students[l](x.float()), y.float(), t["loss"]))
             n += 1
         val = {l: tot[l] / n for l in self.layers}
+        for l, v in val.items():  # a finite but absurd validation loss: log it loudly, the best-checkpoint logic protects the result
+            b = self.best_val.get(l)
+            if b and v > 10 * b:
+                self.log.warning("validation spike on layer %d at step %d: %.4g vs best %.4g (lr %.2e). Best weights are safe; "
+                                 "if it recurs, lower train.lr", l, self.step, v, b, self.lr)
+                self.sess.journal("val_spike", layer=l, step=self.step, val=v, best=b, lr=self.lr)
+        self.last_eval_step, self.last_val = self.step, val
         improved = False
         for l, v in val.items():
             if torch.isfinite(torch.tensor(v)) and v < self.best_val.get(l, float("inf")) * (1 - 1e-4):
@@ -321,8 +335,7 @@ class Trainer:
             return True
         if kind == "oom":
             self.oom_retries += 1
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            backends.empty_cache(self.device)
             if self.bs > 1 and self.oom_retries <= 20:
                 self.bs = max(1, self.bs // 2)
                 self.log.warning("out of memory: batch size -> %d and retrying the step", self.bs)
@@ -352,6 +365,35 @@ class Trainer:
             return "no improvement for %d evaluations" % self.stale
         return None
 
+    def status_text(self, lr, losses):
+        done = self.step - self.start_step
+        el = max(1e-9, time.time() - self.t_start)
+        rate = done / el
+        s = self.cfg["stop"]["max_steps"]
+        eta = " ETA %s" % ui.fmt_duration((s - self.step) / rate) if s and rate > 0 and self.step < s else ""
+        mi = backends.mem_info(self.device) if backends.is_gpu(self.device) else None
+        mem = "  mem %.1fG" % ((mi[1] - mi[0]) / 2 ** 30) if mi else ""
+        best = "/".join("%.3f" % self.best_val[l] for l in self.layers if l in self.best_val)
+        return "step %d%s  %s  best %s  lr %.1e  %.2f it/s%s%s" % (
+            self.step, "/%d" % s if s else "", " ".join("L%d %.3f" % (l, v) for l, v in losses.items()), best or "-", lr, rate, eta, mem)
+
+    def summary(self, reason):
+        done = self.step - self.start_step
+        el = time.time() - self.t_start
+        self.log.info("summary: %d steps this run in %s (%.2f it/s), now at step %d; best val %s", done, ui.fmt_duration(el),
+                      done / el if el else 0, self.step, {l: round(v, 4) for l, v in self.best_val.items()})
+        sp = self.sess.path
+        if reason.startswith("no improvement"):
+            if done == 0:
+                self.log.warning("this session had already stopped on its patience rule, so no steps ran. To keep training: "
+                                 "ldkit set %s stop.patience_evals=%d, then ldkit train %s", sp, self.cfg["stop"]["patience_evals"] * 2, sp)
+            self.log.info("converged: next -> ldkit evaluate %s ; ldkit export %s student.pt ; ldkit report %s", sp, sp, sp)
+        elif reason == "max_steps reached":
+            self.log.info("reached the step limit: if validation was still improving, raise it: ldkit set %s stop.max_steps=%d", sp,
+                          self.cfg["stop"]["max_steps"] * 2)
+        elif reason.startswith("signal") or reason == "low_memory":
+            self.log.info("stopped early: resume with  ldkit train %s", sp)
+
     def heartbeat(self, force=False):
         if force or time.time() - self._hb > 5:
             self._hb = time.time()
@@ -376,6 +418,8 @@ class Trainer:
             self.setup()
             self.resume_or_init()
             self.phase = "train"
+            self.start_step = self.step
+            self.t_start = time.time()
             self.sess.update_state(status="running", reason="", pid=os.getpid(), device=self.device, started=time.time())
             self.sess.journal("start", step=self.step, device=self.device, layers=self.layers)
             self.log.info("training layers %s on %s from step %d (bs=%d lr=%.2e)", self.layers, self.device, self.step, self.bs, self.lr)
@@ -402,9 +446,14 @@ class Trainer:
                 if self.step % s["ckpt_every"] == 0:
                     self._save()
                 self.heartbeat()
+                if self.live.due():
+                    self.live.update(self.status_text(lr, losses))
+            self.live.clear()
             self.log.info("stopping: %s", reason)
-            self.validate()
+            if self.step != self.last_eval_step:
+                self.validate()
             self._save()
+            self.summary(reason)
             code = EXIT_INTERRUPT if reason.startswith("signal") else EXIT_MEMORY if reason == "low_memory" else EXIT_OK
             self.sess.update_state(status="stopped" if code else "completed", reason=reason, step_live=self.step)
         except KeyboardInterrupt:
@@ -431,6 +480,7 @@ class Trainer:
             if explain(e):
                 self.log.error("hint: %s", explain(e))
         finally:
+            self.live.clear()
             self.sess.journal("stop", code=code, reason=reason, step=self.step)
             try:
                 self.csv.close()

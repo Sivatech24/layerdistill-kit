@@ -48,7 +48,7 @@ def run_wizard(out=print):
         cfg["model"]["name"] = ask("model id or path", "Qwen/Qwen3-1.7B")
     elif k == "3":
         cfg["model"]["name"] = "py:" + ask("path/to/file.py:build_model", "my_model.py:build_model")
-    cfg["model"]["device"] = ask("device (auto/cpu/cuda/cuda:1)", "auto")
+    cfg["model"]["device"] = ask("device (auto / cpu / cuda[:N] NVIDIA+AMD / xpu Intel / mps Apple)", "auto")
     cfg["model"]["dtype"] = ask("teacher dtype", "float32", choices=("float32", "bfloat16", "float16"))
     n_layers = None
     if ask("inspect the model now (loads it)?", "y", choices=("y", "n")) == "y":
