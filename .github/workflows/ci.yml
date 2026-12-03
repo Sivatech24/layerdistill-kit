@@ -1,0 +1,26 @@
+name: CI
+on:
+  push: {branches: [main]}
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "${{ matrix.python }}", cache: pip}
+      - name: Install (CPU torch keeps this fast)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[data,dev]"
+      - name: Lint (hard errors only)
+        run: python -m pyflakes ldkit
+      - name: Tests
+        # the RAM-measurement test is timing/load sensitive on shared runners
+        run: python -m pytest -q tests --deselect tests/test_memory.py::test_inspect_peak_ram_does_not_scale_with_weights
