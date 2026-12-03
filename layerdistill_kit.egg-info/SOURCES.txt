@@ -48,9 +48,12 @@ ldkit/configs/rtx3050-8gb.yaml
 ldkit/configs/smollm3-3b.yaml
 ldkit/configs/tiny_demo.yaml
 tests/__init__.py
+tests/arch_models.py
 tests/conftest.py
+tests/test_architectures.py
 tests/test_backends.py
 tests/test_ldkit.py
 tests/test_logging.py
 tests/test_memory.py
+tests/test_real_models.py
 tests/test_recovery.py

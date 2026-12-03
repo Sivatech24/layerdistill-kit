@@ -15,7 +15,7 @@ import traceback
 import torch
 
 from . import backends, ckpt, data as datamod, memory
-from .adapters import HybridController, capture_many
+from .adapters import HybridController, capture_many, text_cfg
 from .distill import layer_loss
 from .errors import DistillError, LDKitError, explain
 from . import ui
@@ -112,8 +112,8 @@ class Trainer:
         self.layers = sorted(set(t["layers"]))
         for l in self.layers:
             self.ctrl.check_index(l)
-        self.d_model = self.model.config.hidden_size
-        self.vocab = self.model.config.vocab_size
+        self.d_model = text_cfg(self.model).hidden_size
+        self.vocab = text_cfg(self.model).vocab_size
         self.students, self.opts = {}, {}
         for l in self.layers:
             torch.manual_seed(t["seed"] + l)

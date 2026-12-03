@@ -8,7 +8,7 @@ import tempfile
 import torch
 
 from . import backends, ckpt
-from .adapters import HybridController
+from .adapters import HybridController, text_cfg
 from .errors import LDKitError
 from .student import build_student
 
@@ -23,7 +23,7 @@ def inspect_model(mcfg, out=print):
     else:
         model = memory.meta_model(mcfg)
     ctrl = HybridController(model, mcfg.get("layers_path"), mcfg.get("attn_attr"))
-    c = model.config
+    c = text_cfg(model)
     n = memory.n_params(model)
     out("model          : %s (%s)  %.2fB parameters" % (name, type(model).__name__, n / 1e9))
     out("layers path    : %s  (%d decoder layers)" % (ctrl.layers_path, ctrl.n_layers))
@@ -149,14 +149,14 @@ def evaluate(sess, which="best", out=print):
     ctrl = HybridController(model, cfg["model"]["layers_path"], cfg["model"]["attn_attr"])
     studs = {}
     for l, sd in sds.items():
-        m = build_student(model.config.hidden_size, cfg["student"]).to(dev)
+        m = build_student(text_cfg(model).hidden_size, cfg["student"]).to(dev)
         m.load_state_dict(sd)
         studs[l] = m.eval()
     g = torch.Generator().manual_seed(1234)
-    ev = torch.randint(0, model.config.vocab_size, (8, cfg["train"]["seq_len"]), generator=g)
+    ev = torch.randint(0, text_cfg(model).vocab_size, (8, cfg["train"]["seq_len"]), generator=g)
     if cfg["data"]["source"] != "random":
         from . import data as datamod
-        _, ev = datamod.build(cfg, model.config.vocab_size, cfg["train"]["seq_len"])
+        _, ev = datamod.build(cfg, text_cfg(model).vocab_size, cfg["train"]["seq_len"])
     from .evaluate import compare_stream
     res = compare_stream(model, ctrl, studs, ev, 2, dev)
     out("teacher : ppl %.3f" % res["teacher_ppl"])

@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: layerdistill-kit
-Version: 0.3.0
+Version: 0.3.1
 Summary: Distil attention layers of open LLMs into Mamba (SSM) layers: crash-safe CLI trainer for NVIDIA, AMD, Intel and Apple GPUs
 Author: SIVA
 License-Expression: MIT
@@ -30,116 +30,136 @@ Requires-Dist: build; extra == "dev"
 Requires-Dist: twine; extra == "dev"
 Dynamic: license-file
 
-# ldkit – a small DistillKit-style tool for attention → Mamba layer distillation
+# layerdistill-kit (`ldkit`)
 
-Take an open-source 1–4B causal LM, replace chosen attention layers with Mamba (selective-SSM) students distilled
-layer-by-layer from the frozen teacher, and get a report: perplexity, KL/top-1 agreement vs the teacher, latency, and
-decode-cache size. This is the Hugging Face front-end of the LayerDistill project (the C/C++/CUDA toolkit lives in
-`layerdistill-native`; this tool is pure PyTorch so it runs on a Kaggle T4, Ubuntu or CPU).
+Replace attention layers of an open-source causal LLM with Mamba (selective state-space) layers, **one layer at a time**: a
+small Mamba student is trained to reproduce what the frozen teacher's attention layer outputs, then swapped in. `ldkit` is a
+CLI trainer around that idea: interactive setup, one folder per session, continuous training until a stop rule or Ctrl-C,
+crash-safe checkpoints, rollback/resume, structured logs and a built-in diagnoser.
 
-## Run
-    pip install -e .[test]            # torch, transformers, pyyaml
-    ldkit run configs/tiny_demo.yaml  # no download, ~10 s on CPU, writes runs/tiny_demo/{results.json,report.html}
-    ldkit run configs/qwen3-1.7b.yaml # real model (needs internet; pip install datasets)
-    ldkit run configs/qwen3-4b.yaml   # or configs/smollm3-3b.yaml
-    ldkit run cfg.yaml --set distill.steps=50 --set model.device=cpu
-    pytest -q tests                   # 11 tests
+> **Status: alpha.** Verified on a real run (below) and on CPU by 50+ automated tests. Not yet verified on AMD, Intel or Apple
+> hardware (see *GPU support*). Inference with the converted model does **not** yet use a recurrent state, so the memory/latency
+> advantage of Mamba is not realised at inference time; today the tool measures *how faithfully* layers can be converted.
 
-## How it works
-1. Load the model; locate decoder layers and `self_attn` (override with `model.layers_path` / `model.attn_attr`).
-2. Capture each target layer's attention input/output from the teacher with forward hooks (cached once, teacher frozen).
-3. Train a `MambaBlock` (portable chunked selective scan; uses `mamba_ssm` automatically if installed and it passes a
-   one-time numerical check) with normalised MSE + cosine loss.
-4. Swap students in non-destructively (originals are kept; `restore_exact` in the report proves restoring is bit-exact),
-   evaluate, repeat per sweep entry (`sweep.layers`, `sweep.combos`).
-Errors carry hints (`error:` / `hint:`), e.g. gated model, no network, OOM, NaN loss, bad layer index, bad config key.
+## Measured on a real machine
+RTX 3050 8 GB, 8 GB RAM, Qwen3-1.7B (bf16, ~3.5 GB VRAM), layers 8 and 20, Wikitext-2, batch 2 x 128 tokens, one seed:
 
-## Honest status
-* Verified here: unit tests and a full run on a **random-weight tiny model** (mechanics only: scan == reference,
-  causality, loss drops, swap/restore exact, CLI, report). On random weights the perplexity numbers are meaningless.
-* **Not verified: real 2–4B models.** The sandbox had no Hugging Face access and no GPU. The configs are untested on
-  Qwen3-1.7B/4B and SmolLM3-3B; layer indices assume 28/36-layer models. Expect to tune `lr`, `steps`, `seq_len`.
-* Evaluation is teacher-forced with `use_cache=False` (a swapped layer does not populate the KV cache), so latency is
-  prefill latency with a pure-PyTorch scan and is not a decode benchmark. Cache sizes are analytic.
-* Student math is fp32; peak memory on a 4B model is dominated by the model itself plus cached activations.
-* Only standard softmax-attention layers can be targets; hybrid models (Granite 4, Nemotron-H) already contain SSM layers.
-
----
-# Session trainer (`ldkit new / train / status / rollback ...`)
-
-    ldkit doctor                     # CUDA, dependencies, disk, atomic-write check
-    ldkit inspect Qwen/Qwen3-1.7B    # layers, attention type, KV bytes: pick conversion targets
-    ldkit new                        # wizard: model (HF id / folder / your .py) -> student params -> stop rules -> folder
-    ldkit train runs/session         # trains continuously; resumes automatically; Ctrl-C = save and exit
-    ldkit train cfg.yaml             # same, creating the session from a config
-    ldkit status runs/session        # state, best loss, checkpoints, recent events
-    ldkit set runs/session train.lr=0.0005 stop.max_steps=100000   # tune between runs
-    ldkit rollback runs/session --to 200      # or --to previous; newer checkpoints are set aside, not deleted
-    ldkit verify|evaluate|export runs/session # checksums / hybrid-vs-teacher metrics / student weights (.pt, .safetensors)
-
-Custom model: `model.name: "py:my_model.py:build_model"` (returns an HF-style causal LM). Custom student:
-`student.custom: "my_student.py:build"` where `build(d_model, cfg)` returns a module mapping (B,L,D)->(B,L,D).
-
-Stops when: `stop.max_steps`, `max_minutes`, every layer's val loss <= `target_val_loss`, `patience_evals` evaluations
-without improvement, or Ctrl-C/SIGTERM. The best student per layer (by validation loss) is kept in `best.ldck`.
-
-## Session folder
-`session.json` config · `state.json` status machine · `journal.jsonl` fsync'd event log · `metrics.csv` · `logs/ldkit.log`
-(rotating) · `ckpt/step-*.ldck` · `best.ldck` · `lock`. Exit codes: 0 ok, 2 config, 65 diverged, 70 software, 74 disk/IO,
-75 GPU fault, 130 interrupted.
-
-## Failure handling (each row has a test in tests/test_recovery.py)
-| Event | What happens |
+| | |
 |---|---|
-| Power cut / `kill -9` / OOM-killer | Checkpoints are written temp -> fsync -> rename -> fsync(dir) with a SHA-256 header, so a file is old or complete, never half. Next `ldkit train` detects the dead run (state says running, lock free), resumes from the last good checkpoint. Resume is bit-for-bit the same as an uninterrupted run on CPU (tested). |
-| Torn / bit-rotted checkpoint | Fails its checksum, is moved to `ckpt/corrupt/`, the previous one is used. |
-| Ctrl-C / SIGTERM / SIGHUP | Finishes the step, validates, saves, exits 130. A second signal aborts at once (last checkpoint stays valid). |
-| NaN/Inf loss or gradient | Update is skipped, state rolled back to the last checkpoint, lr x `lr_backoff`; after `max_nan_retries` it stops as *diverged* (65). |
-| CUDA out of memory | Cache cleared, batch size halved, step retried (persisted in the checkpoint). |
-| GPU fault (Xid, illegal access, device assert) | A wedged CUDA context cannot be repaired in-process, so the worker exits 75 and the supervisor restarts it on `recovery.fallback_device` from the last checkpoint. |
-| Software exception / native crash | Traceback goes to the journal; the supervisor restarts up to `max_restarts` with back-off, then gives up with a clear message. |
-| Disk full | Old checkpoints are pruned and the save retried once; otherwise the run is paused (74) with a hint, not corrupted. |
-| Two processes on one session | Refused by an OS file lock (released automatically if the holder dies). |
-| Whole machine down | Nothing in-process can help; use `deploy/ldkit-resume.service` so the session resumes at boot. |
+| training | 7,150 steps in ~45 min, stopped by the patience rule; resumed and verified afterwards |
+| student loss (val, mse+cos) | layer 8: 1.69 -> 0.595, layer 20: 2.22 -> 0.404 (plateaued; lr auto-reduced 10x) |
+| hybrid vs teacher (16 x 128 tokens) | perplexity 40.05 vs 40.54, KL 0.043, top-1 agreement 89.8% |
+| after only 30 steps | perplexity 42.30, KL 0.122, top-1 agreement 84.7% |
 
-`ldkit train` does not allow changing the student architecture or target layers once a session has trained (checkpoints
-depend on them); other parameters can be changed with `ldkit set` while stopped.
-Fault injection for your own testing: `debug.inject: ["nan@15", "oom@8", "gpu@12", "crash@25", "enospc@20", "exception@5"]`.
+Read this carefully: the evaluation set is small (about 2k tokens), so a perplexity slightly *below* the teacher's is noise,
+not an improvement. KL and top-1 agreement are the meaningful numbers. About 1 in 10 next-token argmaxes still differ after
+converting 2 of 28 layers, so conversion is not lossless. One validation spike (layer 20, step 1600) occurred and was absorbed
+by best-checkpoint tracking; `ldkit diagnose` flags it.
 
-## CUDA, honestly
-Training runs on the GPU through PyTorch's CUDA kernels (`model.device: auto`, optional `train.amp: bf16`), and uses
-`mamba_ssm`'s fused scan if installed and numerically verified. **This was only executed on CPU here**: there is no GPU
-in the build sandbox, so the CUDA paths and the GPU-fault fallback are untested on real hardware (the logic is covered with
-injected faults). The student's hot loop is the selective scan; a custom C++/CUDA scan kernel (reusing the kernels in
-`layerdistill-native`) is the planned acceleration, not part of this release. Windows is untested (no file lock there).
+## Install
+```
+pip install torch                      # FIRST, the build for your GPU: https://pytorch.org/get-started/locally/
+pip install "layerdistill-kit[data]"   # [data] adds `datasets` for Hugging Face text
+ldkit doctor                           # shows your GPU(s), dependencies, disk, atomic-write check
+```
+Python >= 3.9. `pip install layerdistill-kit` alone pulls the default PyTorch wheel (NVIDIA CUDA on Linux), which is wrong for
+AMD/Intel GPUs: install the right torch first.
 
+## GPU support
+`ldkit` contains no vendor kernels. It runs on whatever PyTorch backend you have, through `ldkit.backends`:
 
----
-# 8 GB RAM + RTX 3050 (8 GB VRAM): what changed and how to run
+| GPU | `model.device` | Needs | Status |
+|---|---|---|---|
+| NVIDIA | `cuda` / `auto` | CUDA build of PyTorch | **verified** (RTX 3050) |
+| AMD | `cuda` / `rocm` / `auto` | ROCm build of PyTorch (Linux) | **untested**, code path shared with CUDA |
+| Intel (Arc, Data Center) | `xpu` / `sycl` / `auto` | PyTorch with XPU support + oneAPI runtime (SYCL) | **untested** |
+| Apple silicon | `mps` | macOS PyTorch | **untested**; memory pre-check limited |
+| any CPU | `cpu` | | verified (all tests) |
 
-**Why `ldkit inspect Qwen/Qwen3-1.7B` froze the machine:** it loaded the *whole model in float32 on the CPU* (1.7B x 4 B = 7+ GB,
-plus conversion copies) just to print its layer count. On 8 GB of RAM that means swap-thrashing / the OOM killer, which takes
-VS Code down with it. Fixed:
+Everything the student uses (linear, conv1d, einsum, cumsum, exp, softplus) is a standard op on all of these. Fused
+`mamba_ssm` kernels are used only on CUDA/ROCm and only after a numerical self-check. `ldkit devices` lists what was found.
+Hand-written SYCL/HIP kernels are not included; they would only matter for speed, not for running.
 
-* `inspect` and every size check now build the model on PyTorch's `meta` device: structure and parameter count with **no
-  weights allocated** (a few MB). It prints whether the model fits your RAM/VRAM before anything is loaded.
-* Loading checks the fit first and **refuses with a hint instead of attempting an impossible load**.
-* Weights go **disk -> GPU directly** (`device_map`, needs `accelerate`), in bf16 (`model.dtype: auto` = bf16 on RTX 30xx), never
-  as a full copy in CPU RAM. `ldkit download` saves the model to a local folder first (resumable, safetensors only).
-* Evaluation no longer stores full-vocabulary logits (150k x tokens) for teacher and hybrid in RAM; it streams batch by batch.
-* Dataset loading is streamed and bounded. A RAM watchdog stops the run cleanly (checkpoint, exit 76) if free RAM drops under
-  `session.min_free_ram_mb`.
-* **Numerical bug found and fixed on the way:** the portable Mamba scan had a backward pass that overflowed to NaN once the
-  step size grew (finite loss, NaN gradients), so training wasted time in NaN rollbacks. It now uses an exact, stable chunked scan
-  (regression tests included).
+## Quick start
+```
+ldkit download Qwen/Qwen3-1.7B --dir models        # resumable, safetensors only
+ldkit inspect models/Qwen3-1.7B                    # structure + "does it fit my RAM/VRAM", loads no weights
+ldkit example rtx3050-8gb -o my.yaml               # bundled configs: ldkit example
+ldkit train my.yaml                                # Ctrl-C saves; same command resumes
+ldkit status runs/<session> ; ldkit diagnose runs/<session>
+ldkit evaluate runs/<session> ; ldkit export runs/<session> student.pt
+```
+Interactive setup instead of a YAML: `ldkit new`. Custom model: `model.name: "py:my_model.py:build_model"`; custom student:
+`student.custom: "my_student.py:build"` (`build(d_model, cfg)` returns a module mapping (B,L,D) -> (B,L,D)).
 
-    pip install -e .                         # installs torch, transformers>=4.51, accelerate, ...
-    ldkit doctor                             # confirms the GPU and bf16
-    ldkit download Qwen/Qwen3-1.7B --dir models
-    ldkit inspect models/Qwen3-1.7B          # no weights loaded; shows the fit verdict
-    ldkit train configs/rtx3050-8gb.yaml
+## Commands
+`new` `train` `status` `list` `set` `rollback` `verify` `evaluate` `export` `logs` `diagnose` `report` `bundle` `inspect`
+`download` `devices` `doctor` `example` `run` (one-shot demo + HTML report). `ldkit <cmd> -h` for options.
 
-Budget on the 3050: Qwen3-1.7B in bf16 is ~4 GB of VRAM, leaving ~3.5 GB for students/activations; the config uses batch 2,
-length 128, `chunk: 4`, activation checkpointing. If you see "out of memory" the trainer halves the batch by itself. 3-4B models do
-not fit an 8 GB card in bf16 (4-bit loading is not implemented).
-VS Code: `.vscode/launch.json` has debug entries for inspect/train/status; `runs/` and `models/` are excluded from search/watchers.
+## Logs and diagnosis
+Every session folder holds `logs/ldkit.log` (readable), `logs/ldkit.jsonl` (structured), `logs/errors.log` (warnings and errors
+with tracebacks), `journal.jsonl` (fsync'd event record), `metrics.csv`. The terminal shows coloured lines plus one live status
+line (step, losses, best, lr, it/s, ETA, GPU memory). `--log-level`, `-q`, `--json-logs`, `--no-color` control it.
+* `ldkit logs <s> [--level WARNING] [--errors] [--grep X] [-f]` view, filter, follow.
+* `ldkit diagnose <s>` explains failures and tuning (spikes, tiny validation set, convergence, reused data) with the next command.
+* `ldkit report <s>` HTML loss curves + findings. `ldkit bundle <s>` zips logs/config/environment for a bug report (no weights; your
+  home path becomes `~`).
+
+## Failure handling (each row is covered by a test, on CPU with injected faults)
+| Event | Behaviour |
+|---|---|
+| Power cut / `kill -9` / OOM-killer | Checkpoints are temp-file -> fsync -> rename -> fsync(dir), SHA-256 checked. Next `ldkit train` detects the dead run and resumes from the last good checkpoint, bit-for-bit identical to an uninterrupted CPU run. |
+| Torn / bit-rotted checkpoint | Fails its checksum, is quarantined in `ckpt/corrupt/`, the previous one is used. |
+| Ctrl-C / SIGTERM / SIGHUP | Finishes the step, validates, saves, exits 130. |
+| NaN/Inf | Rolls back to the last checkpoint, lowers lr; after `max_nan_retries` stops as *diverged*. |
+| Out of memory (any vendor) | Halves the batch size and retries the step. |
+| GPU fault | Worker exits 75; the supervisor restarts on `recovery.fallback_device` from the last checkpoint. |
+| Exception / native crash | Traceback in the journal; supervisor restarts with back-off up to `max_restarts`. |
+| Bad model/data/config | Exit 78, **not retried** (retrying cannot help). |
+| Disk full / low RAM | Prunes and retries once, else pauses cleanly / stops with a checkpoint (exit 76). |
+| Two writers | Refused by an OS file lock. Whole-machine reboot: `deploy/ldkit-resume.service` resumes at boot. |
+
+Exit codes: 0 ok, 2 config, 65 diverged, 70 software, 74 disk, 75 GPU, 76 low RAM, 78 setup, 130 interrupted.
+`rollback --to N|previous` is reversible (newer checkpoints are set aside). `set` changes parameters between runs; the student
+architecture and target layers are frozen once training starts.
+
+## Memory safety (8 GB RAM machines)
+Inspection and size checks use the `meta` device (no weights). Loading checks the fit first and refuses instead of freezing the
+machine; weights stream disk -> GPU in bf16 via `accelerate`. Evaluation streams batches; datasets stream; a RAM watchdog stops
+cleanly below `session.min_free_ram_mb`. 3-4B models do not fit an 8 GB card in bf16 (4-bit loading is not implemented).
+
+## Compare teacher vs student on the same prompts
+
+```bash
+ldkit compare sessions/<name> -p "The capital of France is" -p "def fib(n):" --max-new-tokens 48
+ldkit compare sessions/<name> --prompts-file my_prompts.txt --each   # blank-line separated prompts; --each tests each converted layer alone
+```
+
+Both models decode greedily on identical prompts. You get the free-run outputs side by side (first differing token) plus teacher-forced top-1 agreement, KL and NLL (the hybrid is fed the teacher's own text, the fairer measure). JSON + HTML land in `<session>/compare/`. A handful of prompts is anecdotal, not a benchmark; generation is slow (no recurrent state, `use_cache=False`).
+
+## Prove it: quality, recall, efficiency (v0.3.0)
+
+Three commands reuse open-source tooling instead of re-inventing it. Each runs teacher and converted model on identical inputs and writes JSON into the session folder.
+
+```bash
+S=runs/qwen3-1.7b-rtx3050
+pip install "lm_eval>=0.4"                          # EleutherAI lm-evaluation-harness (MIT), only needed for `tasks`
+ldkit tasks  $S --tasks arc_easy,hellaswag,piqa --limit 200   # standard benchmarks, delta vs teacher with stderr
+ldkit needle $S --lengths 256,512,1024,2048 --samples 10      # needle-in-a-haystack recall (RULER-style retrieval)
+ldkit bench  $S --lengths 512,1024,2048,4096                  # prefill/decode speed, peak memory, analytic cache size
+ldkit compare $S --each --cache                               # prompts side by side, fast decoding
+```
+
+`--cache` / `bench` / `needle` use **recurrent-state decoding**: converted layers keep a fixed-size state while the remaining attention layers
+keep their KV cache. This needs layer 0 to stay attention (otherwise they fall back to full recompute). Read the numbers honestly:
+converting k of L layers can remove at most k/L of the KV cache (2 of 28 layers: under 8%), and the pure-PyTorch scan can make *prefill*
+slower than fused attention. Students trained on 128-token sequences are not expected to recall across thousands of tokens; if the teacher
+scores under 80% at a length, `needle` flags that length as uninformative. Not run on a real GPU yet: the CPU tests prove that cached and
+full-recompute decoding give identical logits, not the speed on your hardware.
+
+Heavier suites to plug in later: [RULER](https://github.com/NVIDIA/RULER) (Apache-2.0, multi-task long context), mamba-ssm fused kernels
+(source-only on PyPI, needs a CUDA toolchain; `ldkit` uses them automatically if installed and numerically verified).
+
+## Not done / roadmap
+Recurrent-state inference (the actual Mamba memory saving), multi-seed statistics, 4-bit loading, GPU-vendor testing beyond NVIDIA,
+Windows (no file lock), fused custom kernels for non-CUDA backends. License: MIT (change before publishing if you prefer another).

@@ -4,7 +4,7 @@ import time
 import torch
 import torch.nn.functional as F
 
-from .adapters import capture
+from .adapters import capture, text_cfg
 from .errors import DistillError
 from .mamba import MambaBlock
 
@@ -19,7 +19,7 @@ def layer_loss(pred, tgt, kind):
 
 
 def distill_layer(model, ctrl, layer, train_ids, scfg, dcfg, device, log=print):
-    d_model = model.config.hidden_size
+    d_model = text_cfg(model).hidden_size
     student = MambaBlock(d_model, scfg["d_state"], scfg["d_conv"], scfg["expand"], checkpoint=scfg["checkpoint"]).to(device)
     torch.manual_seed(dcfg["seed"] + layer)
     opt = torch.optim.AdamW(student.parameters(), lr=dcfg["lr"], weight_decay=0.0)

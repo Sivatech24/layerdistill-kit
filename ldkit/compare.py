@@ -17,7 +17,7 @@ import time
 import torch
 import torch.nn.functional as F
 
-from .adapters import HybridController
+from .adapters import HybridController, text_cfg
 from .errors import LDKitError
 from .student import build_student
 
@@ -162,7 +162,7 @@ def load_pair(sess, which, layers=None):
     ctrl = HybridController(model, cfg["model"]["layers_path"], cfg["model"]["attn_attr"])
     studs = {}
     for l, sd in sds.items():
-        m = build_student(model.config.hidden_size, cfg["student"]).to(dev)
+        m = build_student(text_cfg(model).hidden_size, cfg["student"]).to(dev)
         m.load_state_dict(sd)
         studs[l] = m.eval()
     if layers:

@@ -26,6 +26,32 @@ def _resolve(obj, path):
     return obj
 
 
+def text_cfg(obj):
+    """Config of the text decoder. Multimodal wrappers (Gemma3, Llava, Qwen-VL ...) keep it in `text_config`; for an ordinary
+    model this is just `model.config`."""
+    c = getattr(obj, "config", obj)
+    try:
+        return c.get_text_config()
+    except Exception:
+        return c
+
+
+NON_TEXT = ("vision", "visual", "image", "audio", "speech", "video", "projector")
+
+
+def _attn_candidates(model):
+    """Every nn.ModuleList of >= 2 blocks whose first block holds an attention module, best guess first: the list as long as the text
+    config's layer count, outside vision/audio towers, then the longest."""
+    c = text_cfg(model)
+    want = getattr(c, "num_hidden_layers", None) or getattr(c, "n_layer", None)
+    out = []
+    for name, mod in model.named_modules():
+        if isinstance(mod, nn.ModuleList) and len(mod) >= 2 and any(isinstance(getattr(mod[0], a, None), nn.Module) for a in ATTN_NAMES):
+            out.append((name, mod, len(mod) == want, not any(w in name.lower() for w in NON_TEXT)))
+    out.sort(key=lambda t: (not t[2], not t[3], -len(t[1])))
+    return out
+
+
 def find_layers(model, layers_path=None):
     paths = (layers_path,) if layers_path else LAYER_PATHS
     for p in paths:
@@ -35,10 +61,19 @@ def find_layers(model, layers_path=None):
             continue
         if isinstance(layers, nn.ModuleList) and len(layers) > 0:
             return p, layers
+    cands = _attn_candidates(model)
+    if not layers_path and cands:   # unusual layout (multimodal wrapper, custom model): take the best-matching block list
+        return cands[0][0], cands[0][1]
+    kind = type(model).__name__
+    if not cands:
+        raise LayerDiscoveryError(
+            "%s has no decoder blocks with a softmax-attention module" % kind + (" at '%s'" % layers_path if layers_path else ""),
+            hint="This looks like a pure state-space / non-attention model, so there is nothing to convert. For a hybrid or unusual model, "
+                 "set model.layers_path and model.attn_attr.")
+    found = ", ".join("%s (%d blocks)" % (n, len(m)) for n, m, _, _ in cands[:4])
     raise LayerDiscoveryError(
-        "could not find the decoder layer list" + (" at '%s'" % layers_path if layers_path else ""),
-        hint="Set model.layers_path in the config (e.g. 'model.layers'). Print the structure with "
-             "`python -c \"print(model)\"` to find the ModuleList of decoder blocks.")
+        "could not find the decoder layer list at '%s'" % layers_path,
+        hint="Block lists that contain attention in this model: %s. Set model.layers_path to the text decoder's." % found)
 
 
 def attn_name(layer, preferred=None):
@@ -86,7 +121,19 @@ class HybridController:
     def __init__(self, model, layers_path=None, attn_attr=None):
         self.model = model
         self.layers_path, self.layers = find_layers(model, layers_path)
-        self.attn_attr = attn_name(self.layers[0], attn_attr)
+        try:
+            self.attn_attr = attn_name(self.layers[0], attn_attr)
+        except LayerDiscoveryError:
+            if attn_attr:
+                raise
+            for layer in self.layers[1:]:     # hybrid models: layer 0 may be a state-space block; use the first attention layer's name
+                try:
+                    self.attn_attr = attn_name(layer)
+                    break
+                except LayerDiscoveryError:
+                    continue
+            else:
+                raise
         self.n_layers = len(self.layers)
         self.originals = {}
         self.stateful = False

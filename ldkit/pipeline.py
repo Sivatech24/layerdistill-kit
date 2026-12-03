@@ -7,7 +7,7 @@ import time
 import torch
 
 from . import data as datamod
-from .adapters import HybridController, sanity_forward
+from .adapters import HybridController, sanity_forward, text_cfg
 from .distill import distill_layer
 from .evaluate import cache_bytes, compare_stream, latency_ms
 from .modelio import load_model
@@ -18,7 +18,7 @@ def run(cfg, log=print):
     os.makedirs(out, exist_ok=True)
     model, device = load_model(cfg["model"])
     ctrl = HybridController(model, cfg["model"]["layers_path"], cfg["model"]["attn_attr"])
-    vocab, d = model.config.vocab_size, cfg["distill"]
+    vocab, d = text_cfg(model).vocab_size, cfg["distill"]
     train, ev = datamod.build(cfg, vocab, max(d["seq_len"], cfg["eval"]["seq_len"]))
     train = train[:, :d["seq_len"]]
     ev = ev[:, :cfg["eval"]["seq_len"]]
@@ -53,7 +53,7 @@ def run(cfg, log=print):
     base_mem = {str(L): cache_bytes(model, ctrl, [], L, 0) for L in cfg["eval"]["latency_lens"]}
     res = {"config": cfg, "env": {"torch": torch.__version__, "python": platform.python_version(), "device": device,
                                   "time": time.strftime("%Y-%m-%d %H:%M:%S")},
-           "model": {"name": cfg["model"]["name"], "layers": ctrl.n_layers, "hidden": model.config.hidden_size},
+           "model": {"name": cfg["model"]["name"], "layers": ctrl.n_layers, "hidden": text_cfg(model).hidden_size},
            "baseline": {**base, "latency_ms": base_lat, "cache_bytes": base_mem}, "results": results,
            "curves": {str(l): dstats[l]["history"] for l in need}, "restore_exact": restored}
     with open(os.path.join(out, "results.json"), "w") as f:

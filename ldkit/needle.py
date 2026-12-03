@@ -14,6 +14,7 @@ import time
 import torch
 
 from . import compare
+from .adapters import text_cfg
 from .errors import LDKitError
 
 FILLER = [
@@ -56,7 +57,7 @@ def build_prompt(tok, n_tokens, depth, rng, chat=False):
 
 def run_needle_core(model, ctrl, studs, tok, device, lengths, depths, samples, seed=0, max_new=8, out=print):
     eos = compare.eos_ids(model, tok)
-    maxlen = getattr(model.config, "max_position_embeddings", None)
+    maxlen = getattr(text_cfg(model), "max_position_embeddings", None)
     cells = []
     for n in lengths:
         if maxlen and n > maxlen:

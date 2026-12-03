@@ -19,6 +19,7 @@ from . import backends
 from .errors import LDKitError
 from .evaluate import cache_bytes
 from . import compare
+from .adapters import text_cfg
 
 
 def _peak(device):
@@ -81,8 +82,8 @@ def measure(model, ctrl, studs, device, ids, decode_tokens, reps):
 def run_bench_core(model, ctrl, studs, device, lengths, decode_tokens=32, reps=3, out=print):
     if 0 in studs:
         raise LDKitError("bench needs layer 0 to stay attention (cached decoding)", hint="Use --layers with the other converted layers.")
-    vocab = model.config.vocab_size
-    maxlen = getattr(model.config, "max_position_embeddings", None)
+    vocab = text_cfg(model).vocab_size
+    maxlen = getattr(text_cfg(model), "max_position_embeddings", None)
     state_bytes = int(sum(s.state_bytes() for s in studs.values()) / max(1, len(studs))) if hasattr(next(iter(studs.values())), "state_bytes") else 0
     g = torch.Generator().manual_seed(0)
     # warm-up so first-call kernel and allocator start-up do not land in the first measurement

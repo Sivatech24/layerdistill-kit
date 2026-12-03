@@ -68,7 +68,8 @@ def vocab_size(mcfg):
         return None
     from transformers import AutoConfig
     try:
-        return AutoConfig.from_pretrained(name, trust_remote_code=mcfg.get("trust_remote_code", False)).vocab_size
+        cfg = AutoConfig.from_pretrained(name, trust_remote_code=mcfg.get("trust_remote_code", False))
+        return (cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg).vocab_size
     except Exception:
         return None
 

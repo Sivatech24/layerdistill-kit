@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from . import backends
+from .adapters import text_cfg
 from .errors import EvalError
 
 
@@ -44,7 +45,7 @@ def latency_ms(model, device, vocab, length, reps=3):
 
 def cache_bytes(model, ctrl, converted, length, student_bytes):
     """Per-sequence decode memory: KV cache of remaining attention layers + fixed SSM state of converted ones (fp16 KV)."""
-    c = model.config
+    c = text_cfg(model)
     kv_heads = getattr(c, "num_key_value_heads", c.num_attention_heads)
     hd = getattr(c, "head_dim", None) or c.hidden_size // c.num_attention_heads
     attn_layers = ctrl.n_layers - len(converted)
