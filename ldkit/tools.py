@@ -83,7 +83,7 @@ def doctor(out=print):
         out("transformers: MISSING (pip install transformers)")
     devices(out)
     try:
-        import mamba_ssm  # noqa: F401
+        __import__("mamba_ssm")   # presence check (also catches a broken install)
         out("mamba_ssm: present (fused scan used automatically after a numerical self-check)")
     except Exception:
         out("mamba_ssm: absent (portable PyTorch scan is used)")

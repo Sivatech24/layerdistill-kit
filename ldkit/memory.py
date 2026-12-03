@@ -125,7 +125,7 @@ def load_weights(mcfg, dtype, device):
     """Load weights directly onto `device` without a full CPU copy when `accelerate` is available."""
     kw = {"trust_remote_code": mcfg.get("trust_remote_code", False), "low_cpu_mem_usage": True}
     try:
-        import accelerate  # noqa: F401
+        __import__("accelerate")   # presence check only
         have_acc = True
     except ImportError:
         have_acc = False
