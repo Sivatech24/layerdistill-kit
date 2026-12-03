@@ -26,7 +26,7 @@ def selective_scan_reference(u, dt, A, B, C, D):
     return torch.stack(ys, 1) + u * D
 
 
-def selective_scan_chunked(u, dt, A, B, C, D, chunk=8, min_log_decay=-30.0):
+def selective_scan_chunked(u, dt, A, B, C, D, chunk=8, min_log_decay=-30.0, h0=None, return_state=False):
     """Exact chunked scan, stable in forward AND backward.
 
     Inside a chunk the state is h_i = sum_{j<=i} exp(cs_i - cs_j) * bx_j with cs the running sum of dt*A. Every exponent is
@@ -52,7 +52,7 @@ def selective_scan_chunked(u, dt, A, B, C, D, chunk=8, min_log_decay=-30.0):
     decay = diff.masked_fill(~keep, -1e4).exp()                    # exponent <= 0 wherever it is used
     h_local = torch.einsum("bcijdn,bcjdn->bcidn", decay, bx)
     P = cs.exp()                                                    # decay of the state carried in from the previous chunk
-    h_prev = u.new_zeros(b, di, n)
+    h_prev = u.new_zeros(b, di, n) if h0 is None else h0
     outs = []
     for c in range(nc):
         hc = h_local[:, c] + P[:, c] * h_prev.unsqueeze(1)
@@ -60,7 +60,8 @@ def selective_scan_chunked(u, dt, A, B, C, D, chunk=8, min_log_decay=-30.0):
         outs.append(hc)
     h = torch.stack(outs, 1).view(b, L, di, n)
     y = (h * C.unsqueeze(2)).sum(-1) + u * D
-    return y[:, :l]
+    # padded steps have dt = 0 (decay 1, no input), so h_prev is the exact state after step l
+    return (y[:, :l], h_prev) if return_state else y[:, :l]
 
 
 _FAST_STATE = {"checked": False, "ok": False}
@@ -129,19 +130,45 @@ class MambaBlock(nn.Module):
         """Recurrent state (fp32) a decoder would keep per sequence, independent of context length."""
         return 4 * (self.d_inner * self.d_state + self.d_inner * (self.d_conv - 1))
 
-    def _forward(self, x):
+    def _forward(self, x, want_state=False):
         b, l, _ = x.shape
         xi, z = self.in_proj(x).chunk(2, dim=-1)
-        xi = F.silu(self.conv1d(xi.transpose(1, 2))[..., :l]).transpose(1, 2)
+        xt = xi.transpose(1, 2)
+        xi = F.silu(self.conv1d(xt)[..., :l]).transpose(1, 2)
         dt, Bm, Cm = torch.split(self.x_proj(xi), [self.dt_rank, self.d_state, self.d_state], dim=-1)
         dt = F.softplus(self.dt_proj(dt))
         A = -torch.exp(self.A_log.float())
+        if want_state:  # always the portable scan: it hands back the exact final state
+            y, h = selective_scan_chunked(xi, dt, A, Bm, Cm, self.D, chunk=self.chunk, return_state=True)
+            k = self.d_conv - 1
+            conv = F.pad(xt, (k, 0))[..., -k:] if k > 0 else xt[..., :0]
+            return self.out_proj(y * F.silu(z)), {"conv": conv.contiguous(), "ssm": h}
         y = None
         if self.backend in ("auto", "mamba_ssm"):
             y = _try_fast_scan(xi, dt, A, Bm, Cm, self.D)
         if y is None:
             y = selective_scan_chunked(xi, dt, A, Bm, Cm, self.D, chunk=self.chunk)
         return self.out_proj(y * F.silu(z))
+
+    def forward_with_state(self, x):
+        """Prefill: the same output as forward(), plus the recurrent state (conv tail + SSM state) for decoding."""
+        return self._forward(x.to(self.in_proj.weight.dtype), want_state=True)
+
+    @torch.no_grad()
+    def step(self, x, state):
+        """Decode ONE token: x (batch, d_model) -> (y (batch, d_model), new state). Matches forward() on the whole sequence;
+        cost and memory do not grow with the context length (that is the point of the conversion)."""
+        x = x.to(self.in_proj.weight.dtype)
+        xi, z = self.in_proj(x).chunk(2, dim=-1)
+        win = torch.cat([state["conv"].to(xi.dtype), xi.unsqueeze(-1)], -1)          # (b, d_inner, d_conv)
+        xc = F.silu((win * self.conv1d.weight[:, 0, :]).sum(-1) + self.conv1d.bias)
+        dt, Bm, Cm = torch.split(self.x_proj(xc), [self.dt_rank, self.d_state, self.d_state], dim=-1)
+        dt = F.softplus(self.dt_proj(dt))
+        A = -torch.exp(self.A_log.float())
+        dA = (dt.unsqueeze(-1) * A).clamp(min=-30.0).exp()
+        h = dA * state["ssm"] + (dt * xc).unsqueeze(-1) * Bm.unsqueeze(1)
+        y = (h * Cm.unsqueeze(1)).sum(-1) + xc * self.D
+        return self.out_proj(y * F.silu(z)), {"conv": win[..., 1:], "ssm": h}
 
     def forward(self, x):
         x = x.to(self.in_proj.weight.dtype)

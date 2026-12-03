@@ -1,9 +1,18 @@
 torch>=2.1
-transformers>=4.45
+transformers>=4.51
+accelerate
+huggingface_hub
+safetensors
 pyyaml
 
-[test]
-pytest
-
-[text]
+[data]
 datasets
+
+[dev]
+pytest
+pyflakes
+build
+twine
+
+[eval]
+lm_eval>=0.4

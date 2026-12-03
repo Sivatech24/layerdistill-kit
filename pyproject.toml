@@ -23,6 +23,7 @@ dependencies = ["torch>=2.1", "transformers>=4.51", "accelerate", "huggingface_h
 
 [project.optional-dependencies]
 data = ["datasets"]
+eval = ["lm_eval>=0.4"]
 dev = ["pytest", "pyflakes", "build", "twine"]
 
 [project.scripts]

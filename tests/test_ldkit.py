@@ -144,3 +144,151 @@ def test_compare_prompts(tmp_path):
     j = json.load(open(glob.glob(str(tmp_path / "c" / "compare" / "*.json"))[0]))
     assert len(j["variants"]) == 3 and len(j["prompts"][0]["teacher"]["tokens"]) == 6
     assert glob.glob(str(tmp_path / "c" / "compare" / "*.html"))
+
+
+def _tiny_qwen(layers=4, vocab=256):
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    torch.manual_seed(0)
+    cfg = Qwen3Config(vocab_size=vocab, hidden_size=64, intermediate_size=128, num_hidden_layers=layers, num_attention_heads=4,
+                      num_key_value_heads=2, head_dim=16, max_position_embeddings=512, tie_word_embeddings=False)
+    return Qwen3ForCausalLM(cfg).eval()
+
+
+def test_mamba_step_matches_forward():
+    from ldkit.mamba import MambaBlock
+    torch.manual_seed(1)
+    blk = MambaBlock(32, d_state=8, chunk=4).eval()
+    x = torch.randn(2, 21, 32)
+    with torch.no_grad():
+        full = blk(x)
+        pre, st = blk.forward_with_state(x[:, :9])
+        assert torch.allclose(pre, full[:, :9], atol=1e-5)
+        for t in range(9, 21):
+            y, st = blk.step(x[:, t], st)
+            assert torch.allclose(y, full[:, t], atol=1e-4), t
+        # prefill shorter than the conv window must also work
+        pre2, st2 = blk.forward_with_state(x[:, :2])
+        y, _ = blk.step(x[:, 2], st2)
+        assert torch.allclose(y, full[:, 2], atol=1e-4)
+
+
+def test_cached_generation_equals_full_recompute():
+    from ldkit.adapters import HybridController
+    from ldkit.mamba import MambaBlock
+    from ldkit import compare
+    model = _tiny_qwen()
+    ctrl = HybridController(model, None, None)
+    studs = {l: MambaBlock(64, d_state=8, chunk=4).eval() for l in (1, 2)}
+    ids = torch.randint(0, 256, (1, 17))
+    with compare.hybrid(ctrl, studs):
+        gen, lg = compare.greedy_cached(model, ids, 10, set(), ctrl, keep_logits=True)
+    with ctrl.use(studs):           # reference: no cache, the whole sequence recomputed every step
+        for i in range(len(gen)):
+            full = torch.cat([ids, torch.tensor([gen[:i]], dtype=torch.long)], 1)
+            ref = model(input_ids=full, use_cache=False).logits[0, -1].float()
+            assert torch.allclose(lg[i], ref, atol=1e-3), (i, float((lg[i] - ref).abs().max()))
+    # teacher alone through the same function
+    t_gen = compare.greedy_cached(model, ids, 6, set())
+    assert t_gen == compare.greedy(model, ids, 6, set())
+    assert not ctrl.converted()
+
+
+def test_layer0_conversion_falls_back_to_recompute():
+    from ldkit.adapters import HybridController
+    from ldkit.mamba import MambaBlock
+    from ldkit import compare
+    from ldkit.errors import LDKitError
+    model = _tiny_qwen(layers=3)
+    ctrl = HybridController(model, None, None)
+    studs = {0: MambaBlock(64, d_state=8, chunk=4).eval()}
+    ids = torch.randint(0, 256, (1, 9))
+    with compare.hybrid(ctrl, studs):
+        assert not ctrl.stateful
+        a = compare.generate(model, ids, 5, set(), ctrl)
+    with ctrl.use(studs):
+        assert a == compare.greedy(model, ids, 5, set())
+    with ctrl.use(studs, stateful=True):
+        with pytest.raises(LDKitError):
+            compare.greedy_cached(model, ids, 3, set(), ctrl)
+
+
+def _hybrid_setup(layers=(1, 2), n_layers=4):
+    from ldkit.adapters import HybridController
+    from ldkit.mamba import MambaBlock
+    model = _tiny_qwen(layers=n_layers)
+    ctrl = HybridController(model, None, None)
+    return model, ctrl, {l: MambaBlock(64, d_state=8, chunk=4).eval() for l in layers}
+
+
+def test_bench_core_cpu():
+    from ldkit import bench
+    model, ctrl, studs = _hybrid_setup()
+    lines = []
+    res = bench.run_bench_core(model, ctrl, studs, "cpu", [64, 128], decode_tokens=3, reps=2, out=lines.append)
+    assert [r["length"] for r in res["rows"]] == [64, 128]
+    r = res["rows"][1]
+    assert r["teacher"]["prefill_ms"] > 0 and r["hybrid"]["decode_ms_per_token"] > 0
+    assert r["teacher"]["peak_total_mib"] is None            # CPU: no accelerator peak counter, reported as n/a
+    # 2 of 4 layers converted -> the analytic cache must shrink, but by less than half-plus-state
+    assert 0 < r["analytic_saving_pct"] < 50
+    assert not ctrl.converted()                              # teacher restored
+    with pytest.raises(Exception):
+        bench.run_bench_core(model, ctrl, {0: studs[1]}, "cpu", [64])
+
+
+def test_needle_core_cpu_and_determinism():
+    import random
+    from ldkit import needle
+    from ldkit.compare import ByteTokenizer
+    tok = ByteTokenizer()
+    ids, key, value = needle.build_prompt(tok, 300, 0.5, random.Random(5))
+    assert 290 <= len(ids) <= 310 and tok.decode(ids).count(value) == 1 and key in tok.decode(ids)
+    assert needle.build_prompt(tok, 300, 0.5, random.Random(5))[0] == ids
+    pos_lo = tok.decode(needle.build_prompt(tok, 600, 0.1, random.Random(1))[0]).find("secret code for")
+    pos_hi = tok.decode(needle.build_prompt(tok, 600, 0.9, random.Random(1))[0]).find("secret code for")
+    assert pos_lo < pos_hi
+    model, ctrl, studs = _hybrid_setup()
+    lines = []
+    res = needle.run_needle_core(model, ctrl, studs, tok, "cpu", [200, 256], [0.1, 0.9], 2, out=lines.append)
+    assert len(res["cells"]) == 4 and len(res["summary"]) == 2
+    assert all(0 <= c["teacher"] <= 1 and 0 <= c["hybrid"] <= 1 for c in res["cells"])
+    assert not ctrl.converted()
+
+
+def test_tasks_core_with_stub_harness():
+    from ldkit import tasks
+    model, ctrl, studs = _hybrid_setup()
+    seen = []
+
+    class FakeLM:
+        def __init__(self, pretrained, tokenizer, batch_size):
+            self.m = pretrained
+
+    def fake_eval(model, tasks, num_fewshot, limit, log_samples):
+        swapped = bool(ctrl.converted())
+        seen.append(swapped)
+        return {"results": {"arc_easy": {"alias": "arc_easy", "acc,none": 0.60 - 0.05 * swapped, "acc_stderr,none": 0.02,
+                                         "acc_norm,none": 0.55 - 0.04 * swapped, "acc_norm_stderr,none": 0.02}}}
+
+    lines = []
+    res = tasks.run_tasks_core(model, ctrl, studs, object(), ["arc_easy"], limit=50, out=lines.append, simple_evaluate=fake_eval, hflm=FakeLM)
+    assert seen == [False, True]                     # teacher first, then the converted model
+    r = {(x["task"], x["metric"]): x for x in res["rows"]}
+    assert abs(r[("arc_easy", "acc")]["delta"] + 0.05) < 1e-9 and r[("arc_easy", "acc")]["teacher_stderr"] == 0.02
+    assert not ctrl.converted()
+
+
+def test_tasks_without_harness_gives_hint(monkeypatch):
+    import builtins
+    from ldkit import tasks
+    from ldkit.errors import LDKitError
+    real = builtins.__import__
+
+    def fake(name, *a, **k):
+        if name.startswith("lm_eval"):
+            raise ImportError("no lm_eval")
+        return real(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", fake)
+    with pytest.raises(LDKitError) as e:
+        tasks._import_lm_eval()
+    assert "pip install" in str(e.value) or "pip install" in (getattr(e.value, "hint", "") or "")

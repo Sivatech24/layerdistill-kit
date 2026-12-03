@@ -249,9 +249,36 @@ def cmd_compare(a):
             raise ConfigError("cannot read %s: %s" % (a.prompts_file, e))
         prompts += [p.strip("\n") for p in raw.split("\n\n") if p.strip()]  # blank-line separated, so prompts may be multi-line
     layers = [int(x) for x in a.layers.replace(",", " ").split()] if a.layers else None
-    res = compare.run_compare(sess, prompts or None, a.which, layers, a.each, a.max_new_tokens, a.chat)
+    res = compare.run_compare(sess, prompts or None, a.which, layers, a.each, a.max_new_tokens, a.chat, cache=a.cache)
     jp, hp = compare.save(sess, res, compare.load_tokenizer(sess.read_config()), a.out)
     print("\nsaved %s\n      %s" % (jp, hp))
+    return 0
+
+
+def _ints(text, cast=int):
+    try:
+        return [cast(x) for x in text.replace(",", " ").split()]
+    except ValueError:
+        raise ConfigError("cannot read '%s' as a list of numbers" % text, hint="Example: --lengths 512,1024,2048")
+
+
+def cmd_bench(a):
+    from . import bench
+    bench.run_bench(Session.open(a.session), _ints(a.lengths), a.decode_tokens, a.reps, a.which, _ints(a.layers) if a.layers else None)
+    return 0
+
+
+def cmd_needle(a):
+    from . import needle
+    needle.run_needle(Session.open(a.session), _ints(a.lengths), _ints(a.depths, float), a.samples, a.which,
+                      _ints(a.layers) if a.layers else None, a.seed)
+    return 0
+
+
+def cmd_tasks(a):
+    from . import tasks
+    tasks.run_tasks(Session.open(a.session), [t for t in a.tasks.replace(",", " ").split()], a.limit or None, a.num_fewshot, a.batch_size, a.which,
+                    _ints(a.layers) if a.layers else None)
     return 0
 
 
@@ -346,7 +373,31 @@ def build_parser():
     p.add_argument("--layers", help="only swap these trained layers, e.g. 8 or 8,20")
     p.add_argument("--each", action="store_true", help="also test every converted layer on its own")
     p.add_argument("--chat", action="store_true", help="wrap prompts in the model's chat template (non-thinking)")
+    p.add_argument("--cache", action="store_true", help="decode with the KV cache + recurrent state (fast; the converted layers keep a fixed-size state)")
     p.add_argument("-o", "--out", help="HTML report path")
+    p = add("bench", cmd_bench, "measure prefill/decode speed and peak memory, teacher vs converted, plus analytic cache sizes")
+    p.add_argument("session")
+    p.add_argument("--lengths", default="512,1024,2048,4096")
+    p.add_argument("--decode-tokens", type=int, default=32)
+    p.add_argument("--reps", type=int, default=3, help="timed prefill repetitions per length (default 3)")
+    p.add_argument("--which", choices=("best", "latest"), default="best")
+    p.add_argument("--layers", help="only swap these trained layers")
+    p = add("needle", cmd_needle, "needle-in-a-haystack recall, teacher vs converted, same prompts")
+    p.add_argument("session")
+    p.add_argument("--lengths", default="256,512,1024,2048")
+    p.add_argument("--depths", default="0.1,0.5,0.9", help="needle position as a fraction of the context")
+    p.add_argument("--samples", type=int, default=10, help="prompts per (length, depth) cell")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--which", choices=("best", "latest"), default="best")
+    p.add_argument("--layers", help="only swap these trained layers")
+    p = add("tasks", cmd_tasks, "standard benchmarks (EleutherAI lm-evaluation-harness), teacher vs converted")
+    p.add_argument("session")
+    p.add_argument("--tasks", default="arc_easy,hellaswag,piqa")
+    p.add_argument("--limit", type=int, default=200, help="examples per task (use 0 for all)")
+    p.add_argument("--num-fewshot", type=int, default=0)
+    p.add_argument("--batch-size", type=int, default=2)
+    p.add_argument("--which", choices=("best", "latest"), default="best")
+    p.add_argument("--layers", help="only swap these trained layers")
     add("devices", cmd_devices, "list usable accelerators (NVIDIA / AMD ROCm / Intel XPU / Apple MPS) and what auto picks")
     add("doctor", cmd_doctor, "check CUDA, dependencies, disk and atomic-write support")
     p = add("download", cmd_download, "download a model to a local folder (resumable), then train from that folder")

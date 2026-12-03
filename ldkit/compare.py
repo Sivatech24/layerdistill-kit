@@ -17,7 +17,6 @@ import time
 import torch
 import torch.nn.functional as F
 
-from . import backends
 from .adapters import HybridController
 from .errors import LDKitError
 from .student import build_student
@@ -100,6 +99,47 @@ def greedy(model, ids, n_new, eos):
     return out
 
 
+def _fwd(model, **kw):
+    try:
+        return model(**kw)
+    except TypeError:
+        kw.pop("logits_to_keep", None)
+        return model(**kw)
+
+
+def hybrid(ctrl, students):
+    """Context manager: swap the students in. Uses recurrent-state decoding unless layer 0 is converted (the KV cache
+    bookkeeping of the Hugging Face models reads layer 0's cache, so a converted layer 0 needs the slow full-recompute path)."""
+    return ctrl.use(students, stateful=(0 not in students))
+
+
+@torch.no_grad()
+def greedy_cached(model, ids, n_new, eos, ctrl=None, keep_logits=False):
+    """Greedy decoding with a KV cache for the attention layers and a recurrent state for converted layers:
+    one token per step, cost independent of how long the context already is."""
+    if ctrl is not None:
+        if 0 in ctrl.converted() and ctrl.stateful:
+            raise LDKitError("cached decoding is not possible when layer 0 is converted", hint="Use the uncached path, or convert other layers.")
+        ctrl.reset_states()
+    out = _fwd(model, input_ids=ids, use_cache=True, logits_to_keep=1)
+    pkv = out.past_key_values
+    logits = [out.logits[0, -1].float()]
+    gen = [int(logits[-1].argmax())]
+    while len(gen) < n_new and gen[-1] not in eos:
+        out = _fwd(model, input_ids=torch.tensor([[gen[-1]]], device=ids.device), past_key_values=pkv, use_cache=True, logits_to_keep=1)
+        pkv = out.past_key_values
+        logits.append(out.logits[0, -1].float())
+        gen.append(int(logits[-1].argmax()))
+    return (gen, torch.stack(logits)) if keep_logits else gen
+
+
+def generate(model, ids, n_new, eos, ctrl=None):
+    """Greedy generation by the fastest valid path for what is currently installed."""
+    if ctrl is not None and ctrl.originals and not ctrl.stateful:
+        return greedy(model, ids, n_new, eos)
+    return greedy_cached(model, ids, n_new, eos, ctrl)
+
+
 @torch.no_grad()
 def teacher_forced(model, prompt_ids, cont, device):
     """Distributions the model assigns at each position of `cont` when fed the prompt + teacher continuation."""
@@ -134,7 +174,7 @@ def load_pair(sess, which, layers=None):
     return cfg, model, ctrl, studs, dev
 
 
-def run_compare(sess, prompts=None, which="best", layers=None, each=False, max_new_tokens=48, chat=False, out=print):
+def run_compare(sess, prompts=None, which="best", layers=None, each=False, max_new_tokens=48, chat=False, out=print, cache=False):
     cfg, model, ctrl, studs, dev = load_pair(sess, which, layers)
     tok = load_tokenizer(cfg)
     eos = eos_ids(model, tok)
@@ -143,18 +183,18 @@ def run_compare(sess, prompts=None, which="best", layers=None, each=False, max_n
     if each and len(studs) > 1:
         variants += [("layer %d only" % l, {l: s}) for l, s in sorted(studs.items())]
     res = {"session": sess.path, "weights": which, "step": sess.read_state().get("step"), "device": dev,
-           "model": str(cfg["model"]["name"]), "max_new_tokens": max_new_tokens, "chat_template": chat,
+           "model": str(cfg["model"]["name"]), "max_new_tokens": max_new_tokens, "chat_template": chat, "cached_decoding": cache,
            "variants": [v for v, _ in variants], "time": time.strftime("%Y-%m-%d %H:%M:%S"), "prompts": []}
     for pi, text in enumerate(prompts):
         ids = torch.tensor([encode(tok, text, chat)], device=dev)
-        t_out = greedy(model, ids, max_new_tokens, eos)
+        t_out = generate(model, ids, max_new_tokens, eos) if cache else greedy(model, ids, max_new_tokens, eos)
         rec = {"prompt": text, "teacher": {"tokens": t_out, "text": tok.decode(t_out)}, "variants": []}
         out("\n[%d/%d] %s" % (pi + 1, len(prompts), text.replace("\n", " ")[:110] + ("..." if len(text) > 110 else "")))
         out("  teacher : %r" % tok.decode(t_out))
         t_lp = teacher_forced(model, ids, t_out, dev) if t_out else None
         for label, sub in variants:
-            with ctrl.use(sub):
-                h_out = greedy(model, ids, max_new_tokens, eos)
+            with (hybrid(ctrl, sub) if cache else ctrl.use(sub)):
+                h_out = generate(model, ids, max_new_tokens, eos, ctrl) if cache else greedy(model, ids, max_new_tokens, eos)
                 h_lp = teacher_forced(model, ids, t_out, dev) if t_out else None
             d = first_diff(t_out, h_out)
             v = {"label": label, "tokens": h_out, "text": tok.decode(h_out), "first_diff": d,

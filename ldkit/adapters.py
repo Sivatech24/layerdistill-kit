@@ -10,7 +10,7 @@ import contextlib
 import torch
 import torch.nn as nn
 
-from .errors import LayerDiscoveryError
+from .errors import LayerDiscoveryError, LDKitError
 
 LAYER_PATHS = ("model.layers", "transformer.h", "model.decoder.layers", "gpt_neox.layers", "layers")
 ATTN_NAMES = ("self_attn", "attn", "attention", "self_attention")
@@ -58,11 +58,25 @@ class Replacement(nn.Module):
     def __init__(self, student):
         super().__init__()
         self.student = student
+        self.stateful = False   # True: decode with the student's recurrent state instead of re-reading the whole sequence
+        self.state = None
+
+    def reset_state(self):
+        self.state = None
 
     def forward(self, hidden_states=None, *args, **kwargs):
         if hidden_states is None:
             hidden_states = args[0]
-        out = self.student(hidden_states)
+        if self.stateful:
+            # More than one token (or no state yet) = a fresh prefill; exactly one token = a decode step on the kept state.
+            # (Feeding a multi-token CONTINUATION of a cached prefix is not supported.)
+            if self.state is None or hidden_states.shape[1] > 1:
+                out, self.state = self.student.forward_with_state(hidden_states)
+            else:
+                out, self.state = self.student.step(hidden_states[:, 0], self.state)
+                out = out.unsqueeze(1)
+        else:
+            out = self.student(hidden_states)
         return out.to(hidden_states.dtype), None
 
 
@@ -75,6 +89,7 @@ class HybridController:
         self.attn_attr = attn_name(self.layers[0], attn_attr)
         self.n_layers = len(self.layers)
         self.originals = {}
+        self.stateful = False
 
     def attn(self, i):
         return getattr(self.layers[i], self.attn_attr)
@@ -87,21 +102,35 @@ class HybridController:
         if i not in self.originals:
             attn_name(self.layers[i], self.attn_attr)
 
-    def apply(self, students):
+    def apply(self, students, stateful=False):
         self.restore()
         for i, s in students.items():
             self.check_index(i)
+            if stateful and not (hasattr(s, "step") and hasattr(s, "forward_with_state")):
+                raise LDKitError("the student for layer %d has no step()/forward_with_state(), so it cannot decode with a state" % i,
+                                 hint="Use the built-in Mamba student, or add those two methods to your custom student.")
             self.originals[i] = self.attn(i)
-            setattr(self.layers[i], self.attn_attr, Replacement(s))
+            rep = Replacement(s)
+            rep.stateful = stateful
+            setattr(self.layers[i], self.attn_attr, rep)
+        self.stateful = stateful
+
+    def reset_states(self):
+        """Forget the recurrent state of every converted layer (call before each new generation)."""
+        for i in self.originals:
+            m = self.attn(i)
+            if isinstance(m, Replacement):
+                m.reset_state()
 
     def restore(self):
         for i, orig in self.originals.items():
             setattr(self.layers[i], self.attn_attr, orig)
         self.originals = {}
+        self.stateful = False
 
     @contextlib.contextmanager
-    def use(self, students):
-        self.apply(students)
+    def use(self, students, stateful=False):
+        self.apply(students, stateful)
         try:
             yield
         finally:
