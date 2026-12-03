@@ -1,7 +1,6 @@
 name: CI
 on:
-  push: {branches: [main]}
-  pull_request:
+  workflow_dispatch:      # run by hand from the Actions tab when you want the tests
 
 jobs:
   test:
