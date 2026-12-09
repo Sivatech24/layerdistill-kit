@@ -259,22 +259,28 @@ def test_tasks_core_with_stub_harness():
     from ldkit import tasks
     model, ctrl, studs = _hybrid_setup()
     seen = []
+    seen_kw = []
 
     class FakeLM:
-        def __init__(self, pretrained, tokenizer, batch_size):
+        def __init__(self, pretrained, tokenizer, batch_size, **kw):
             self.m = pretrained
+            seen_kw.append(kw)
 
     def fake_eval(model, tasks, num_fewshot, limit, log_samples):
         swapped = bool(ctrl.converted())
         seen.append(swapped)
         return {"results": {"arc_easy": {"alias": "arc_easy", "acc,none": 0.60 - 0.05 * swapped, "acc_stderr,none": 0.02,
-                                         "acc_norm,none": 0.55 - 0.04 * swapped, "acc_norm_stderr,none": 0.02}}}
+                                         "acc_norm,none": 0.55 - 0.04 * swapped, "acc_norm_stderr,none": 0.02},
+                            "wikitext": {"alias": "wikitext", "word_perplexity,none": 20.0 + 3 * swapped, "word_perplexity_stderr,none": "N/A"}}}
 
     lines = []
-    res = tasks.run_tasks_core(model, ctrl, studs, object(), ["arc_easy"], limit=50, out=lines.append, simple_evaluate=fake_eval, hflm=FakeLM)
+    res = tasks.run_tasks_core(model, ctrl, studs, object(), ["arc_easy"], limit=50, out=lines.append, simple_evaluate=fake_eval, hflm=FakeLM,
+                               max_length=2048)
+    assert seen_kw[0] == {"max_length": 2048}
     assert seen == [False, True]                     # teacher first, then the converted model
     r = {(x["task"], x["metric"]): x for x in res["rows"]}
     assert abs(r[("arc_easy", "acc")]["delta"] + 0.05) < 1e-9 and r[("arc_easy", "acc")]["teacher_stderr"] == 0.02
+    assert abs(r[("wikitext", "word_perplexity")]["delta"] - 3) < 1e-9      # perplexity metrics are reported too
     assert not ctrl.converted()
 
 

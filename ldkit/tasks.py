@@ -23,6 +23,9 @@ def _import_lm_eval():
         raise LDKitError("lm-evaluation-harness is not installed (%s)" % e, hint='pip install "lm_eval>=0.4"   (or: pip install layerdistill-kit[eval])')
 
 
+KEEP = ("acc", "acc_norm", "exact_match", "f1", "pass@1", "perplexity", "word_perplexity", "byte_perplexity", "bits_per_byte")
+
+
 def _metrics(res):
     """{task: {metric: (value, stderr)}} from lm_eval's results dict, keeping the main accuracy-style metrics."""
     out = {}
@@ -38,11 +41,13 @@ def _metrics(res):
     return out
 
 
-def run_tasks_core(model, ctrl, studs, tok, tasks, limit=None, num_fewshot=0, batch_size=2, out=print, simple_evaluate=None, hflm=None):
+def run_tasks_core(model, ctrl, studs, tok, tasks, limit=None, num_fewshot=0, batch_size=2, out=print, simple_evaluate=None, hflm=None,
+                   max_length=None):
     if simple_evaluate is None or hflm is None:
         lm_eval, HFLM = _import_lm_eval()
         simple_evaluate, hflm = lm_eval.simple_evaluate, HFLM
-    lm = hflm(pretrained=model, tokenizer=tok, batch_size=batch_size)
+    extra = {"max_length": int(max_length)} if max_length else {}   # caps the window of long documents (the converted layers' scan memory grows with it)
+    lm = hflm(pretrained=model, tokenizer=tok, batch_size=batch_size, **extra)
     kw = dict(model=lm, tasks=list(tasks), num_fewshot=num_fewshot, limit=limit, log_samples=False)
     out("teacher: %s" % ", ".join(tasks))
     t = _metrics(simple_evaluate(**kw))
@@ -52,7 +57,7 @@ def run_tasks_core(model, ctrl, studs, tok, tasks, limit=None, num_fewshot=0, ba
     rows = []
     for task in t:
         for metric, (tv, te) in t[task].items():
-            if metric not in ("acc", "acc_norm", "exact_match", "f1", "pass@1") or task not in h or metric not in h[task]:
+            if metric not in KEEP or task not in h or metric not in h[task]:
                 continue
             hv, he = h[task][metric]
             rows.append({"task": task, "metric": metric, "teacher": tv, "teacher_stderr": te, "hybrid": hv, "hybrid_stderr": he, "delta": hv - tv})
@@ -65,10 +70,10 @@ def run_tasks_core(model, ctrl, studs, tok, tasks, limit=None, num_fewshot=0, ba
     return {"rows": rows, "tasks": list(tasks), "limit": limit, "num_fewshot": num_fewshot, "converted": sorted(studs)}
 
 
-def run_tasks(sess, tasks, limit=None, num_fewshot=0, batch_size=2, which="best", layers=None, out=print):
+def run_tasks(sess, tasks, limit=None, num_fewshot=0, batch_size=2, which="best", layers=None, out=print, max_length=None):
     cfg, model, ctrl, studs, dev = compare.load_pair(sess, which, layers)
     tok = compare.load_tokenizer(cfg)
-    res = run_tasks_core(model, ctrl, studs, tok, tasks, limit, num_fewshot, batch_size, out)
+    res = run_tasks_core(model, ctrl, studs, tok, tasks, limit, num_fewshot, batch_size, out, max_length=max_length)
     res.update(session=sess.path, weights=which, model=str(cfg["model"]["name"]), time=time.strftime("%Y-%m-%d %H:%M:%S"))
     d = os.path.join(sess.path, "tasks")
     os.makedirs(d, exist_ok=True)

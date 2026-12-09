@@ -278,7 +278,7 @@ def cmd_needle(a):
 def cmd_tasks(a):
     from . import tasks
     tasks.run_tasks(Session.open(a.session), [t for t in a.tasks.replace(",", " ").split()], a.limit or None, a.num_fewshot, a.batch_size, a.which,
-                    _ints(a.layers) if a.layers else None)
+                    _ints(a.layers) if a.layers else None, max_length=a.max_length)
     return 0
 
 
@@ -395,6 +395,7 @@ def build_parser():
     p.add_argument("--tasks", default="arc_easy,hellaswag,piqa")
     p.add_argument("--limit", type=int, default=200, help="examples per task (use 0 for all)")
     p.add_argument("--num-fewshot", type=int, default=0)
+    p.add_argument("--max-length", type=int, default=2048, help="longest window per document (default 2048; bounds the converted layers' memory)")
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--which", choices=("best", "latest"), default="best")
     p.add_argument("--layers", help="only swap these trained layers")
