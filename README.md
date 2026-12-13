@@ -45,6 +45,14 @@ Errors carry hints (`error:` / `hint:`), e.g. gated model, no network, OOM, NaN 
     ldkit rollback runs/session --to 200      # or --to previous; newer checkpoints are set aside, not deleted
     ldkit verify|evaluate|export runs/session # checksums / hybrid-vs-teacher metrics / student weights (.pt, .safetensors)
 
+## Standalone model folder (`ldkit pack`)
+    ldkit pack runs/session out/qwen3-hybrid --dtype bfloat16     # config + weights + tokenizer + loader code
+    AutoModelForCausalLM.from_pretrained("out/qwen3-hybrid", trust_remote_code=True)   # needs only transformers + torch, not ldkit
+The folder holds the whole hybrid model (the base model is a separate download and is not modified), a loader class, and
+`ldkit_hybrid.json` (provenance and sha256 of every file). `pack` reloads it with plain transformers and compares logits with
+ldkit's own hybrid before it finishes. Limits: text-only models whose classes ship with `transformers`, built-in Mamba student,
+one prompt at a time (no padded batches), no beam search.
+
 Custom model: `model.name: "py:my_model.py:build_model"` (returns an HF-style causal LM). Custom student:
 `student.custom: "my_student.py:build"` where `build(d_model, cfg)` returns a module mapping (B,L,D)->(B,L,D).
 

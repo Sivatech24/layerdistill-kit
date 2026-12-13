@@ -1,3 +1,8 @@
 # Ignore model files and training runs
 /models/
 /runs/
+__pycache__/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
