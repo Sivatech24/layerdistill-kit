@@ -179,7 +179,11 @@ def cmd_export(a):
 
 def cmd_pack(a):
     from .pack import pack
-    r = pack(Session.open(a.session), a.out, a.which, dtype=a.dtype, device=a.device, chunk=a.chunk, verify=not a.no_verify)
+    paths = list(a.paths)
+    if len(paths) < 2:
+        raise LDKitError("pack needs at least one SESSION and then the OUT folder", hint="ldkit pack SESSION [SESSION ...] OUT")
+    out_dir, sess = paths[-1], [Session.open(p) for p in paths[:-1]]
+    r = pack(sess if len(sess) > 1 else sess[0], out_dir, a.which, dtype=a.dtype, device=a.device, chunk=a.chunk, verify=not a.no_verify)
     chk = r.get("check")
     return 0 if chk is None or chk["ok"] else 1
 
@@ -353,8 +357,9 @@ def build_parser():
     p.add_argument("out")
     p.add_argument("--which", choices=("best", "latest"), default="best")
     p = add("pack", cmd_pack, "build a standalone hybrid model folder (config, weights, tokenizer, loader code) for transformers")
-    p.add_argument("session")
-    p.add_argument("out", help="new folder to create")
+    p.add_argument("paths", nargs="+", metavar="SESSION... OUT",
+                   help="one or more session folders (same teacher, different converted layers: their students are merged into ONE model), "
+                        "then the new output folder")
     p.add_argument("--which", choices=("best", "latest"), default="best")
     p.add_argument("--dtype", choices=("auto", "bfloat16", "float16", "float32"), help="dtype of the base weights (default: as the session loads them)")
     p.add_argument("--device", help="load the teacher on this device while packing (e.g. cpu)")

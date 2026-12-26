@@ -216,9 +216,40 @@ def _read_core():
         return f.read()
 
 
+def _merge_students(sessions, which):
+    """Students of one or more sessions of the SAME teacher, merged into one {layer: state_dict}. Layers must not overlap."""
+    from .tools import _students
+    cfg, sds, names, steps = None, {}, [], []
+    for s in sessions:
+        c, d = _students(s, which)
+        if cfg is None:
+            cfg = c
+        else:
+            for k in ("name", "layers_path", "attn_attr"):
+                if c["model"].get(k) != cfg["model"].get(k):
+                    raise LDKitError("cannot merge sessions: model.%s differs (%r and %r)" % (k, cfg["model"].get(k), c["model"].get(k)),
+                                     hint="Only sessions trained on the same teacher can be packed into one model.")
+            skip = ("chunk", "checkpoint", "backend", "custom")
+            sa = {k: v for k, v in cfg["student"].items() if k not in skip}
+            sb = {k: v for k, v in c["student"].items() if k not in skip}
+            if sa != sb:
+                raise LDKitError("cannot merge sessions: the Mamba students have different shapes (%s and %s)" % (sa, sb),
+                                 hint="Train the sessions with the same student settings.")
+        clash = sorted(set(sds) & set(d))
+        if clash:
+            raise LDKitError("cannot merge sessions: layer(s) %s are converted in more than one session" % clash,
+                             hint="Give each session different train.layers.")
+        sds.update(d)
+        names.append(os.path.basename(s.path.rstrip("/")))
+        steps.append(s.read_state().get("step"))
+    return cfg, sds, names, steps
+
+
 def pack(sess, out_dir, which="best", dtype=None, device=None, chunk=4, verify=True, out=print):
-    """Write the standalone hybrid model folder. Returns a dict describing it. `dtype`: dtype of the base weights (default: the
-    one the session loads the teacher in); `chunk`: scan chunk of the packed Mamba layers (smaller = less memory, same numbers)."""
+    """Write the standalone hybrid model folder. Returns a dict describing it. `sess` is one session or a list of sessions of the
+    same teacher with different converted layers (their students are merged into ONE model). `dtype`: dtype of the base weights
+    (default: the one the session loads the teacher in); `chunk`: scan chunk of the packed Mamba layers (smaller = less memory,
+    same numbers)."""
     import gc
 
     import torch
@@ -228,9 +259,13 @@ def pack(sess, out_dir, which="best", dtype=None, device=None, chunk=4, verify=T
     from .compare import load_tokenizer
     from .modelio import load_model
     from .student import build_student
-    from .tools import _students
 
-    cfg, sds = _students(sess, which)
+    sessions = list(sess) if isinstance(sess, (list, tuple)) else [sess]
+    cfg, sds, sess_names, sess_steps = _merge_students(sessions, which)
+    if len(sessions) > 1:
+        out("merging %d sessions (%s) into one model: layers %s" % (len(sessions), ", ".join(sess_names), sorted(sds)))
+        out("note: these students were trained separately, each on the teacher's own layer inputs; the merged model has not been "
+            "measured yet, so evaluate it before relying on it")
     if cfg["student"].get("custom"):
         raise LDKitError("pack supports the built-in Mamba student only (this session uses student.custom)",
                          hint="Use `ldkit export` for the weights of a custom student.")
@@ -321,12 +356,14 @@ def pack(sess, out_dir, which="best", dtype=None, device=None, chunk=4, verify=T
         tok_note = "not saved (%s)" % str(e).splitlines()[0][:100]
         out("note: tokenizer %s" % tok_note)
 
-    st_state = sess.read_state()
-    step = st_state.get("step")
+    st_states = [s.read_state() for s in sessions]
+    st_state = st_states[0]
+    step = st_state.get("step") if len(sessions) == 1 else "; ".join("%s: %s" % (n, t) for n, t in zip(sess_names, sess_steps))
     layers_cfg = text_cfg(model)
     total = int(getattr(layers_cfg, "num_hidden_layers", None) or getattr(layers_cfg, "n_layer", None) or ctrl.n_layers)
-    prov = {"ldkit_version": __version__, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "session": os.path.basename(sess.path.rstrip("/")),
-            "weights": which, "step": step, "best_val": st_state.get("best_val"), "base_model": str(cfg["model"]["name"]),
+    prov = {"ldkit_version": __version__, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "session": ", ".join(sess_names),
+            "weights": which, "step": step, "best_val": (st_state.get("best_val") if len(sessions) == 1
+                                                        else {n: s.get("best_val") for n, s in zip(sess_names, st_states)}), "base_model": str(cfg["model"]["name"]),
             "base_architecture": mname, "converted_layers": layers, "total_layers": total, "base_dtype": _dtype_name(tdtype),
             "student_dtype": "float32", "student": student, "tokenizer": tok_note, "parameters": n_params,
             "kv_cache_saving_upper_bound": round(len(layers) / float(total), 4)}
