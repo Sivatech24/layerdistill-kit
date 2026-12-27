@@ -47,6 +47,7 @@ class Session:
         j = lambda *p: os.path.join(self.path, *p)
         self.f_cfg, self.f_state, self.f_journal = j("session.json"), j("state.json"), j("journal.jsonl")
         self.f_metrics, self.f_lock, self.f_best = j("metrics.csv"), j("lock"), j("best.ldck")
+        self.f_healed, self.f_selection = j("healed.ldck"), j("selection.json")
         self.d_ckpt, self.d_logs = j("ckpt"), j("logs")
         self._lock_fd = None
         self._jfd = None

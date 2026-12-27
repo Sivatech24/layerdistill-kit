@@ -94,19 +94,24 @@ class LDKitHybridForCausalLM(@@BASE_MODEL@@):
         sc = h["student"]
         self._ldkit_attn = h["attn_attr"]
         self._ldkit_layers = sorted(int(i) for i in h["layers"])
+        self._ldkit_sdtype = sc.get("dtype", "float32")
         old = torch.get_default_dtype()
-        torch.set_default_dtype(torch.float32)
+        if self._ldkit_sdtype == "float32":
+            torch.set_default_dtype(torch.float32)
         try:
             for i in self._ldkit_layers:
                 blk = MambaBlock(config.hidden_size, sc["d_state"], sc["d_conv"], sc["expand"], dt_rank=sc.get("dt_rank"),
                                  chunk=sc.get("chunk", 4), checkpoint=False, backend=sc.get("backend", "auto"))
+                if self._ldkit_sdtype != "float32":
+                    blk = blk.to(torch.get_default_dtype())          # follows the dtype the model is being loaded in
                 setattr(layers[i], self._ldkit_attn, _Mixer(blk))
         finally:
             torch.set_default_dtype(old)
         # The Mamba parameters were trained in float32: keep them there when the rest is loaded as bf16/fp16. Set on the instance, after
         # the swap: older transformers check the list inside super().__init__(), before the "student" modules exist.
-        self._keep_in_fp32_modules = ["student"]
-        self._keep_in_fp32_modules_strict = ["student"]
+        if self._ldkit_sdtype == "float32":
+            self._keep_in_fp32_modules = ["student"]
+            self._keep_in_fp32_modules_strict = ["student"]
         self._ldkit_dtype_checked = False
 
     # -- helpers ------------------------------------------------------------------------------------------------------------------
@@ -122,10 +127,13 @@ class LDKitHybridForCausalLM(@@BASE_MODEL@@):
         if self._ldkit_dtype_checked:
             return
         self._ldkit_dtype_checked = True
-        bad = sorted({str(p.dtype) for m in self._ldkit_mixers() for p in m.student.parameters() if p.dtype != torch.float32})
+        want = torch.float32
+        if self._ldkit_sdtype == "float16":                  # half-precision export: the Mamba layers follow the base weights
+            want = next(p.dtype for n, p in self.named_parameters() if ".student." not in n and p.is_floating_point())
+        bad = sorted({str(p.dtype) for m in self._ldkit_mixers() for p in m.student.parameters() if p.dtype != want})
         if bad:
-            warnings.warn("the Mamba layers were loaded as %s, not float32; results can differ from the trained model. Update "
-                          "transformers, or load with dtype=torch.float32." % ", ".join(bad))
+            warnings.warn("the Mamba layers were loaded as %s, not %s; results can differ from the trained model. Update "
+                          "transformers, or load with dtype=torch.%s." % (", ".join(bad), str(want).replace("torch.", ""), self._ldkit_sdtype))
 
     def forward(self, *args, **kwargs):
         self._ldkit_check_dtype()
@@ -177,10 +185,12 @@ model by running the same prompts and scoring text through both (see `ldkit_hybr
 * One prompt at a time (or equal-length prompts): the Mamba layers do not read the attention mask. Beam search is refused.
 * `forward()` is stateless and exact. `generate()` decodes the Mamba layers from a recurrent state; if layer 0 is converted it
   recomputes without a cache (slower).
-* The Mamba weights are stored in float32 and kept there on load (`_keep_in_fp32_modules_strict`). If you see a warning that they were
-  loaded in another dtype, update `transformers`.
-* The scan is plain PyTorch (portable). With `mamba_ssm` installed on an NVIDIA GPU the fused kernel is used after a one-time
-  check against the portable scan; set `ldkit_hybrid.student.backend` to `"portable"` in config.json to forbid it.
+* The Mamba weights are stored in the dtype named by `student_dtype` in `ldkit_hybrid.json` (float16 = the whole model is half
+  precision; float32 = kept in float32 on load, `_keep_in_fp32_modules_strict`). If you see a warning that they were loaded in another
+  dtype, update `transformers`.
+* On a CUDA GPU with `triton` installed the Mamba layers use a fused scan kernel (state kept in float32 registers), after a one-time
+  check against the portable PyTorch scan; otherwise the portable scan is used. Set `ldkit_hybrid.student.backend` to `"portable"` in
+  config.json to forbid the kernel.
 * The base model is a separate model and is not part of this folder. Respect its licence.
 
 Provenance and a sha256 of every file: `ldkit_hybrid.json`.
@@ -206,6 +216,14 @@ def _class_names(model):
     return mname, cname
 
 
+def _stud_tensor(v, students_dtype):
+    import torch
+    v = v.detach().cpu()
+    if v.is_floating_point():
+        v = v.to(torch.float16 if students_dtype == "float16" else torch.float32)
+    return v.contiguous()
+
+
 def _dtype_name(t):
     return str(t).replace("torch.", "")
 
@@ -216,12 +234,18 @@ def _read_core():
         return f.read()
 
 
-def _merge_students(sessions, which):
+def _merge_students(sessions, which, only=None):
     """Students of one or more sessions of the SAME teacher, merged into one {layer: state_dict}. Layers must not overlap."""
     from .tools import _students
     cfg, sds, names, steps = None, {}, [], []
     for s in sessions:
         c, d = _students(s, which)
+        if only is not None:
+            miss = sorted(set(only) - set(d)) if len(sessions) == 1 else []
+            if miss:
+                raise LDKitError("layers %s have no trained student in %s" % (miss, os.path.basename(s.path.rstrip("/"))),
+                                 hint="Available layers: %s" % sorted(d))
+            d = {l: v for l, v in d.items() if l in set(only)}
         if cfg is None:
             cfg = c
         else:
@@ -245,10 +269,11 @@ def _merge_students(sessions, which):
     return cfg, sds, names, steps
 
 
-def pack(sess, out_dir, which="best", dtype=None, device=None, chunk=4, verify=True, out=print):
+def pack(sess, out_dir, which="best", dtype=None, device=None, chunk=4, verify=True, out=print, students_dtype="float32", layers=None):
     """Write the standalone hybrid model folder. Returns a dict describing it. `sess` is one session or a list of sessions of the
     same teacher with different converted layers (their students are merged into ONE model). `dtype`: dtype of the base weights
-    (default: the one the session loads the teacher in); `chunk`: scan chunk of the packed Mamba layers (smaller = less memory,
+    (default: the one the session loads the teacher in); `students_dtype`: "float32" (default) or "float16" (the whole model in half
+    precision); `layers`: pack only these converted layers; `chunk`: scan chunk of the packed Mamba layers (smaller = less memory,
     same numbers)."""
     import gc
 
@@ -261,7 +286,9 @@ def pack(sess, out_dir, which="best", dtype=None, device=None, chunk=4, verify=T
     from .student import build_student
 
     sessions = list(sess) if isinstance(sess, (list, tuple)) else [sess]
-    cfg, sds, sess_names, sess_steps = _merge_students(sessions, which)
+    if students_dtype not in ("float32", "float16"):
+        raise LDKitError("students_dtype must be float32 or float16")
+    cfg, sds, sess_names, sess_steps = _merge_students(sessions, which, layers)
     if len(sessions) > 1:
         out("merging %d sessions (%s) into one model: layers %s" % (len(sessions), ", ".join(sess_names), sorted(sds)))
         out("note: these students were trained separately, each on the teacher's own layer inputs; the merged model has not been "
@@ -293,6 +320,8 @@ def pack(sess, out_dir, which="best", dtype=None, device=None, chunk=4, verify=T
     for l, sd in sds.items():
         m = build_student(hidden, cfg["student"]).to(dev)
         m.load_state_dict(sd)
+        if students_dtype == "float16":
+            m = m.half()                      # the reference forward below sees exactly the weights that get written
         studs[l] = m.eval()
     first = next(p for p in model.parameters() if p.is_floating_point())
     tdtype = first.dtype
@@ -319,7 +348,7 @@ def pack(sess, out_dir, which="best", dtype=None, device=None, chunk=4, verify=T
         tensors[k] = (t.to(tdtype) if t.is_floating_point() else t).contiguous()
     for l, sd in sorted(sds.items()):
         for k, v in sd.items():
-            tensors["%s.%d.%s.student.%s" % (ctrl.layers_path, l, ctrl.attn_attr, k)] = v.detach().cpu().float().contiguous()
+            tensors["%s.%d.%s.student.%s" % (ctrl.layers_path, l, ctrl.attn_attr, k)] = _stud_tensor(v, students_dtype)
     save_file(tensors, os.path.join(out_dir, "model.safetensors"), metadata={"format": "pt"})
     n_params = sum(t.numel() for t in tensors.values())
     del tensors, seen
@@ -329,7 +358,7 @@ def pack(sess, out_dir, which="best", dtype=None, device=None, chunk=4, verify=T
     # ---- config, code, tokenizer ---------------------------------------------------------------------------------------------
     st = studs[layers[0]]
     student = {"d_state": st.d_state, "d_conv": st.d_conv, "expand": st.expand, "dt_rank": st.dt_rank, "chunk": int(chunk),
-               "backend": "auto"}
+               "backend": "auto", "dtype": students_dtype}
     c = model.config.to_dict()
     c.update({"architectures": ["LDKitHybridForCausalLM"], "model_type": HYBRID_TYPE,
               "auto_map": {"AutoConfig": CFG_FILE[:-3] + ".LDKitHybridConfig",
@@ -365,7 +394,7 @@ def pack(sess, out_dir, which="best", dtype=None, device=None, chunk=4, verify=T
             "weights": which, "step": step, "best_val": (st_state.get("best_val") if len(sessions) == 1
                                                         else {n: s.get("best_val") for n, s in zip(sess_names, st_states)}), "base_model": str(cfg["model"]["name"]),
             "base_architecture": mname, "converted_layers": layers, "total_layers": total, "base_dtype": _dtype_name(tdtype),
-            "student_dtype": "float32", "student": student, "tokenizer": tok_note, "parameters": n_params,
+            "student_dtype": students_dtype, "student": student, "tokenizer": tok_note, "parameters": n_params,
             "kv_cache_saving_upper_bound": round(len(layers) / float(total), 4)}
     with open(os.path.join(out_dir, "README.md"), "w", encoding="utf-8") as f:
         f.write(README.format(title="%s + Mamba hybrid" % prov["base_model"], base=prov["base_model"], n=len(layers), total=total,
@@ -384,16 +413,17 @@ def pack(sess, out_dir, which="best", dtype=None, device=None, chunk=4, verify=T
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        result["check"] = verify_folder(out_dir, ref_ids.cpu(), ref, device=dev, out=out)
+        result["check"] = verify_folder(out_dir, ref_ids.cpu(), ref, device=dev, out=out, students_dtype=students_dtype)
     return result
 
 
-def verify_folder(folder, ids, ref_logits, device="cpu", out=print):
+def verify_folder(folder, ids, ref_logits, device="cpu", out=print, students_dtype="float32"):
     """Load `folder` with plain transformers and compare its logits to `ref_logits` (what ldkit's own hybrid produced)."""
     import torch
     from transformers import AutoModelForCausalLM
     m = AutoModelForCausalLM.from_pretrained(folder, trust_remote_code=True, dtype="auto").to(device).eval()
-    bad = sorted({str(p.dtype) for n, p in m.named_parameters() if ".student." in n and p.dtype != torch.float32})
+    want = torch.float16 if students_dtype == "float16" else torch.float32
+    bad = sorted({str(p.dtype) for n, p in m.named_parameters() if ".student." in n and p.dtype != want})
     with torch.no_grad():
         lg = m(input_ids=ids.to(device)).logits.float().cpu()
     diff = (lg - ref_logits).abs().max().item()
@@ -405,7 +435,7 @@ def verify_folder(folder, ids, ref_logits, device="cpu", out=print):
     out("check: loaded %s with transformers alone; max |logit diff| vs ldkit hybrid %.2e, top-1 agree %.1f%% -> %s"
         % (os.path.basename(os.path.abspath(folder)), diff, 100 * top1, "OK" if ok else "MISMATCH"))
     if bad:
-        out("warning: Mamba parameters loaded as %s instead of float32 (this transformers version ignores _keep_in_fp32_modules)"
-            % ", ".join(bad))
+        out("warning: Mamba parameters loaded as %s instead of %s (this transformers version ignores _keep_in_fp32_modules)"
+            % (", ".join(bad), str(want).replace("torch.", "")))
     del m
     return res

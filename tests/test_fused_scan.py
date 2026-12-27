@@ -145,3 +145,24 @@ def test_first_use_under_inference_mode_or_no_grad_still_verifies_and_uses_the_f
     assert M._FUSED_STATE.get("cpu") is True
     assert len(used) >= 2          # the self-check itself and the real forward
     M._FUSED_STATE.pop("cpu", None)
+
+
+def test_fp16_autocast_training_step_fused_equals_portable():
+    """The path used by fp16 training: the fused scan fed half-precision activations by autocast. Its gradients must equal those of the
+    portable scan under the same autocast (the remaining difference to fp32 is plain fp16 rounding, not the kernel)."""
+    def grads(backend, amp):
+        torch.manual_seed(0)
+        blk = M.MambaBlock(16, 4, 4, 1, checkpoint=False, backend=backend)
+        x = torch.randn(2, 24, 16)
+        if amp:
+            with torch.autocast("cpu", dtype=torch.float16):
+                y = blk(x)
+        else:
+            y = blk(x)
+        y.float().pow(2).mean().backward()
+        return {n: p.grad.clone() for n, p in blk.named_parameters()}
+    f16, p16, f32 = grads("triton", True), grads("portable", True), grads("portable", False)
+    for n in f32:
+        assert torch.isfinite(f16[n]).all(), n
+        assert (f16[n] - p16[n]).norm() <= 1e-3 * p16[n].norm() + 1e-9, n
+        assert (f16[n] - f32[n]).norm() <= 0.3 * f32[n].norm() + 1e-9, n

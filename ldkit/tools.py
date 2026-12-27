@@ -128,7 +128,11 @@ def verify(sess, out=print):
 
 def _students(sess, which):
     cfg = sess.read_config()
-    if which == "best":
+    if which == "healed":
+        if not os.path.exists(sess.f_healed):
+            raise LDKitError("this session has no healed checkpoint", hint="Run `ldkit heal %s` first." % sess.path)
+        sd = ckpt.load(sess.f_healed)["students"]
+    elif which == "best":
         if not os.path.exists(sess.f_best):
             raise LDKitError("this session has no best checkpoint yet (no evaluation has completed)",
                              hint="Run `ldkit status %s` to see why training stopped, fix it, and `ldkit train` again." % sess.path)

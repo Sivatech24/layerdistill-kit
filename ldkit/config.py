@@ -86,8 +86,9 @@ def validate(cfg):
     t, st, ss, rc = cfg["train"], cfg["stop"], cfg["session"], cfg["recovery"]
     if t["loss"] not in LOSSES:
         raise ConfigError("train.loss '%s' invalid" % t["loss"], hint="Choose one of: " + ", ".join(LOSSES))
-    if t["amp"] not in ("none", "bf16"):
-        raise ConfigError("train.amp must be none or bf16")
+    if t["amp"] not in ("none", "bf16", "fp16"):
+        raise ConfigError("train.amp must be none, bf16 or fp16",
+                          hint="fp16 = half-precision forward/backward with loss scaling; the optimizer keeps fp32 master weights (T4/V100-class GPUs).")
     if not t["layers"] or not all(isinstance(i, int) and i >= 0 for i in t["layers"]):
         raise ConfigError("train.layers must be a non-empty list of layer indices, e.g. [0, 5]")
     for k in ("batch_size", "seq_len", "reuse", "warmup"):

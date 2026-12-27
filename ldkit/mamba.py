@@ -29,6 +29,11 @@ def selective_scan_reference(u, dt, A, B, C, D):
 
 
 def selective_scan_chunked(u, dt, A, B, C, D, chunk=8, min_log_decay=-30.0, h0=None, return_state=False):
+    with torch.autocast(u.device.type, enabled=False):          # the arithmetic is float32 on purpose, whatever the caller's autocast
+        return _scan_chunked(u, dt, A, B, C, D, chunk, min_log_decay, h0, return_state)
+
+
+def _scan_chunked(u, dt, A, B, C, D, chunk=8, min_log_decay=-30.0, h0=None, return_state=False):
     """Exact chunked scan, stable in forward AND backward.
 
     Inside a chunk the state is h_i = sum_{j<=i} exp(cs_i - cs_j) * bx_j with cs the running sum of dt*A. Every exponent is
@@ -38,6 +43,9 @@ def selective_scan_chunked(u, dt, A, B, C, D, chunk=8, min_log_decay=-30.0, h0=N
     """
     b, l, di = u.shape
     n = A.shape[1]
+    out_dtype = u.dtype                                          # half-precision inputs: do the arithmetic in float32
+    u, dt, A, B, C, D = (x.float() for x in (u, dt, A, B, C, D))
+    h0 = None if h0 is None else h0.float()
     pad = (-l) % chunk
     if pad:  # dt = 0 on padded steps -> decay 1, no input: the carried state is untouched
         u = F.pad(u, (0, 0, 0, pad))
@@ -63,7 +71,8 @@ def selective_scan_chunked(u, dt, A, B, C, D, chunk=8, min_log_decay=-30.0, h0=N
     h = torch.stack(outs, 1).view(b, L, di, n)
     y = (h * C.unsqueeze(2)).sum(-1) + u * D
     # padded steps have dt = 0 (decay 1, no input), so h_prev is the exact state after step l
-    return (y[:, :l], h_prev) if return_state else y[:, :l]
+    y = y[:, :l].to(out_dtype)
+    return (y, h_prev) if return_state else y
 
 
 # ------------------------------------------------------------------------------------------------ fused Triton scan
@@ -241,7 +250,9 @@ def _fused_usable(x, backend):
     try:
         # the check runs lazily on the first forward, which is often under no_grad / inference_mode (generate, serving):
         # it needs gradients itself, so it must not inherit the caller's grad mode
-        with torch.inference_mode(False), torch.enable_grad():
+        # autocast is switched off too: under fp16 training the first call arrives inside autocast, which would turn the portable
+        # reference's einsum into fp16 and make a correct kernel look wrong
+        with torch.inference_mode(False), torch.enable_grad(), torch.autocast(x.device.type, enabled=False):
             g = torch.Generator(device="cpu").manual_seed(0)
             dev, di, n, l = x.device, 24, 12, 37                    # di not a multiple of the block, n not a power of two, odd length
             mk = lambda *s: torch.randn(*s, generator=g).to(dev).requires_grad_(True)
@@ -374,7 +385,7 @@ class MambaBlock(nn.Module):
         A = -torch.exp(self.A_log.float())
         dA = (dt.unsqueeze(-1) * A).clamp(min=-30.0).exp()
         h = dA * state["ssm"] + (dt * xc).unsqueeze(-1) * Bm.unsqueeze(1)
-        y = (h * Cm.unsqueeze(1)).sum(-1) + xc * self.D
+        y = ((h * Cm.unsqueeze(1)).sum(-1) + xc * self.D).to(z.dtype)
         return self.out_proj(y * F.silu(z)), {"conv": win[..., 1:], "ssm": h}
 
     def forward(self, x):

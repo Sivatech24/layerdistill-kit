@@ -119,6 +119,10 @@ class Trainer:
             torch.manual_seed(t["seed"] + l)
             self.students[l] = build_student(self.d_model, c["student"]).to(self.device)
             self.opts[l] = torch.optim.AdamW(self.students[l].parameters(), lr=self.lr, weight_decay=t["weight_decay"])
+        self.scalers = {}
+        self.skipped = self.skip_run = 0
+        if t["amp"] == "fp16":     # fp16 forward/backward; the fp32 weights live only here (optimizer master copy), never in an export
+            self.scalers = {l: torch.amp.GradScaler(backends.torch_type(self.device)) for l in self.layers}
         if c["data"]["source"] == "random":
             self.train_tokens = None
             g = torch.Generator().manual_seed(t["seed"] + 999)
@@ -165,6 +169,8 @@ class Trainer:
         for l in self.layers:
             self.students[l].load_state_dict(obj["students"][l])
             self.opts[l].load_state_dict(obj["opt"][l])
+            if self.scalers and obj.get("scaler", {}).get(l):
+                self.scalers[l].load_state_dict(obj["scaler"][l])
         self.best_val = {int(k): v for k, v in obj["best_val"].items()} or self.best_val
 
     # ---- data -------------------------------------------------------------------------------------------------
@@ -188,10 +194,31 @@ class Trainer:
 
     def _forward_loss(self, l, x):
         t = self.cfg["train"]
-        if t["amp"] == "bf16":
-            with torch.autocast(backends.torch_type(self.device), dtype=torch.bfloat16):
+        if t["amp"] in ("bf16", "fp16"):
+            with torch.autocast(backends.torch_type(self.device), dtype=torch.bfloat16 if t["amp"] == "bf16" else torch.float16):
                 return self.students[l](x)
         return self.students[l](x)
+
+    def _fp16_update(self, l, loss, t):
+        """Loss-scaled backward and step. A step whose gradients overflow is skipped and the scale is lowered (normal for fp16);
+        only a long unbroken run of skipped steps is treated as a failure."""
+        sc, opt = self.scalers[l], self.opts[l]
+        sc.scale(loss).backward()
+        sc.unscale_(opt)
+        gn = torch.nn.utils.clip_grad_norm_(self.students[l].parameters(), t["grad_clip"] or 1e9)
+        if torch.isfinite(gn):
+            self.skip_run = 0
+        else:
+            self.skipped += 1
+            self.skip_run += 1
+            if self.skipped in (1, 10, 100, 1000):
+                self.log.warning("fp16: gradient overflow, step skipped and loss scale lowered (layer %d, step %d; %d skipped so far)",
+                                 l, self.step, self.skipped)
+            if self.skip_run > 200:
+                raise NonFinite("gradient is NaN/Inf for %d steps in a row at step %d (layer %d) even after lowering the loss scale"
+                                % (self.skip_run, self.step, l))
+        sc.step(opt)       # skips the update by itself if unscale_ found inf/NaN
+        sc.update()
 
     def train_step(self):
         t = self.cfg["train"]
@@ -218,6 +245,9 @@ class Trainer:
                 if not torch.isfinite(loss):
                     raise NonFinite("loss is NaN/Inf at step %d (layer %d)" % (self.step, l))
                 self.opts[l].zero_grad(set_to_none=True)
+                if self.scalers:
+                    self._fp16_update(l, loss, t)
+                    continue
                 loss.backward()
                 gn = torch.nn.utils.clip_grad_norm_(self.students[l].parameters(), t["grad_clip"] or 1e9)
                 if not torch.isfinite(gn):
@@ -283,6 +313,8 @@ class Trainer:
                "plateau": self.plateau, "nan_retries": self.nan_retries, "best_val": self.best_val, "meta": self.meta,
                "students": {l: m.state_dict() for l, m in self.students.items()},
                "opt": {l: o.state_dict() for l, o in self.opts.items()}}
+        if self.scalers:
+            obj["scaler"] = {l: sc.state_dict() for l, sc in self.scalers.items()}
         path = self.sess.ckpt_path(self.step)
         for attempt in (1, 2):
             try:

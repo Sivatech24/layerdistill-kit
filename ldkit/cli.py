@@ -177,13 +177,28 @@ def cmd_export(a):
     return 0
 
 
+def cmd_select(a):
+    from .heal import select_layers
+    select_layers(Session.open(a.session), a.k, a.windows, a.which, a.method)
+    return 0
+
+
+def cmd_heal(a):
+    from .heal import heal
+    layers = _ints(a.layers) if a.layers else None
+    heal(Session.open(a.session), layers, a.steps, a.minutes, a.lr, a.bs, a.which, eval_every=a.eval_every, resume=not a.fresh)
+    return 0
+
+
 def cmd_pack(a):
     from .pack import pack
     paths = list(a.paths)
     if len(paths) < 2:
         raise LDKitError("pack needs at least one SESSION and then the OUT folder", hint="ldkit pack SESSION [SESSION ...] OUT")
     out_dir, sess = paths[-1], [Session.open(p) for p in paths[:-1]]
-    r = pack(sess if len(sess) > 1 else sess[0], out_dir, a.which, dtype=a.dtype, device=a.device, chunk=a.chunk, verify=not a.no_verify)
+    layers = _ints(a.layers) if a.layers else None
+    r = pack(sess if len(sess) > 1 else sess[0], out_dir, a.which, dtype=a.dtype, device=a.device, chunk=a.chunk, verify=not a.no_verify,
+             students_dtype=a.students_dtype, layers=layers)
     chk = r.get("check")
     return 0 if chk is None or chk["ok"] else 1
 
@@ -356,11 +371,30 @@ def build_parser():
     p.add_argument("session")
     p.add_argument("out")
     p.add_argument("--which", choices=("best", "latest"), default="best")
+    p = add("select", cmd_select, "choose the k layers whose conversion hurts least (greedy, on held-out text); writes selection.json")
+    p.add_argument("session")
+    p.add_argument("-k", type=int, required=True, help="how many layers to keep converted")
+    p.add_argument("--windows", type=int, default=32, help="held-out text windows used to score each choice")
+    p.add_argument("--which", choices=("best", "latest"), default="best")
+    p.add_argument("--method", choices=("greedy", "rank"), default="greedy", help="greedy = add the best layer one at a time (measures interactions)")
+    p = add("heal", cmd_heal, "train the chosen students together inside the frozen fp16 hybrid (KL to the teacher); writes healed.ldck")
+    p.add_argument("session")
+    p.add_argument("--layers", help="comma-separated layers (default: selection.json)")
+    p.add_argument("--steps", type=int, default=3000)
+    p.add_argument("--minutes", type=float, help="stop after this many minutes (the best weights so far are kept)")
+    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--bs", type=int, default=2)
+    p.add_argument("--eval-every", type=int, default=250)
+    p.add_argument("--which", choices=("best", "latest"), default="best", help="start from these independently trained students")
+    p.add_argument("--fresh", action="store_true", help="ignore an existing healed.ldck")
     p = add("pack", cmd_pack, "build a standalone hybrid model folder (config, weights, tokenizer, loader code) for transformers")
     p.add_argument("paths", nargs="+", metavar="SESSION... OUT",
                    help="one or more session folders (same teacher, different converted layers: their students are merged into ONE model), "
                         "then the new output folder")
-    p.add_argument("--which", choices=("best", "latest"), default="best")
+    p.add_argument("--which", choices=("best", "latest", "healed"), default="best")
+    p.add_argument("--layers", help="pack only these converted layers (comma-separated), e.g. the ones in selection.json")
+    p.add_argument("--students-dtype", choices=("float32", "float16"), default="float32",
+                   help="dtype of the Mamba weights in the folder; float16 = the whole model in half precision")
     p.add_argument("--dtype", choices=("auto", "bfloat16", "float16", "float32"), help="dtype of the base weights (default: as the session loads them)")
     p.add_argument("--device", help="load the teacher on this device while packing (e.g. cpu)")
     p.add_argument("--chunk", type=int, default=4, help="scan chunk of the packed Mamba layers: smaller = less memory, same numbers")
