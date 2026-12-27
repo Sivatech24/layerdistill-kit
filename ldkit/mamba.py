@@ -239,23 +239,26 @@ def _fused_usable(x, backend):
         return _FUSED_STATE[key]
     ok = False
     try:
-        g = torch.Generator(device="cpu").manual_seed(0)
-        dev, di, n, l = x.device, 24, 12, 37                    # di not a multiple of the block, n not a power of two, odd length
-        mk = lambda *s: torch.randn(*s, generator=g).to(dev).requires_grad_(True)
-        u, B, C = mk(2, l, di), mk(2, l, n), mk(2, l, n)
-        dt = (torch.rand(2, l, di, generator=g) * 0.2 + 0.001).to(dev).requires_grad_(True)
-        A = (-torch.rand(di, n, generator=g) * 4 - 0.1).to(dev).requires_grad_(True)
-        D = mk(di)
-        w = torch.randn(2, l, di, generator=g).to(dev)
-        outs = []
-        for fn in (lambda *a: selective_scan_chunked(*a, chunk=4), selective_scan_fused):
-            for p in (u, dt, A, B, C, D):
-                p.grad = None
-            (fn(u, dt, A, B, C, D) * w).sum().backward()
-            outs.append([p.grad.clone() for p in (u, dt, A, B, C, D)] + [fn(u, dt, A, B, C, D).detach()])
-        ok = all(torch.allclose(a, b, rtol=2e-3, atol=2e-3) for a, b in zip(*outs))
-        if not ok:
-            _LOG.warning("fused scan disagrees with the portable scan on %s; using the portable scan", key)
+        # the check runs lazily on the first forward, which is often under no_grad / inference_mode (generate, serving):
+        # it needs gradients itself, so it must not inherit the caller's grad mode
+        with torch.inference_mode(False), torch.enable_grad():
+            g = torch.Generator(device="cpu").manual_seed(0)
+            dev, di, n, l = x.device, 24, 12, 37                    # di not a multiple of the block, n not a power of two, odd length
+            mk = lambda *s: torch.randn(*s, generator=g).to(dev).requires_grad_(True)
+            u, B, C = mk(2, l, di), mk(2, l, n), mk(2, l, n)
+            dt = (torch.rand(2, l, di, generator=g) * 0.2 + 0.001).to(dev).requires_grad_(True)
+            A = (-torch.rand(di, n, generator=g) * 4 - 0.1).to(dev).requires_grad_(True)
+            D = mk(di)
+            w = torch.randn(2, l, di, generator=g).to(dev)
+            outs = []
+            for fn in (lambda *a: selective_scan_chunked(*a, chunk=4), selective_scan_fused):
+                for p in (u, dt, A, B, C, D):
+                    p.grad = None
+                (fn(u, dt, A, B, C, D) * w).sum().backward()
+                outs.append([p.grad.clone() for p in (u, dt, A, B, C, D)] + [fn(u, dt, A, B, C, D).detach()])
+            ok = all(torch.allclose(a, b, rtol=2e-3, atol=2e-3) for a, b in zip(*outs))
+            if not ok:
+                _LOG.warning("fused scan disagrees with the portable scan on %s; using the portable scan", key)
     except Exception as e:
         _LOG.warning("fused scan unusable on %s (%s: %s); using the portable scan", key, type(e).__name__, e)
     _FUSED_STATE[key] = ok

@@ -128,3 +128,20 @@ def test_broken_kernel_falls_back_with_a_warning(monkeypatch, caplog):
     assert any("unusable" in r.message for r in caplog.records)
     assert M._FUSED_STATE["cpu"] is False
     M._FUSED_STATE.pop("cpu", None)
+
+
+@pytest.mark.parametrize("mode", ["inference_mode", "no_grad"])
+def test_first_use_under_inference_mode_or_no_grad_still_verifies_and_uses_the_fused_scan(mode, monkeypatch):
+    """Regression: 0.5.0 ran its one-time self-check under the caller's grad mode, so a model whose first forward was generate() or an
+    inference_mode benchmark logged 'does not require grad' and silently fell back to the slow scan."""
+    M._FUSED_STATE.pop("cpu", None)
+    used = []
+    orig = M.selective_scan_fused
+    monkeypatch.setattr(M, "selective_scan_fused", lambda *a, **k: (used.append(1), orig(*a, **k))[1])
+    a, _ = block_pair()
+    ctx = torch.inference_mode() if mode == "inference_mode" else torch.no_grad()
+    with ctx:
+        a(torch.randn(1, 9, 32))
+    assert M._FUSED_STATE.get("cpu") is True
+    assert len(used) >= 2          # the self-check itself and the real forward
+    M._FUSED_STATE.pop("cpu", None)
