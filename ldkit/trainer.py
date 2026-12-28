@@ -120,7 +120,8 @@ class Trainer:
             self.students[l] = build_student(self.d_model, c["student"]).to(self.device)
             self.opts[l] = torch.optim.AdamW(self.students[l].parameters(), lr=self.lr, weight_decay=t["weight_decay"])
         self.scalers = {}
-        self.skipped = self.skip_run = 0
+        self.skipped = 0
+        self.skip_run = {l: 0 for l in self.layers}      # consecutive skipped steps per layer (a layer with NaN weights must not hide behind the others)
         if t["amp"] == "fp16":     # fp16 forward/backward; the fp32 weights live only here (optimizer master copy), never in an export
             self.scalers = {l: torch.amp.GradScaler(backends.torch_type(self.device)) for l in self.layers}
         if c["data"]["source"] == "random":
@@ -199,6 +200,14 @@ class Trainer:
                 return self.students[l](x)
         return self.students[l](x)
 
+    def _note_skip(self, l, what, t):
+        self.skipped += 1
+        self.skip_run[l] += 1
+        if self.skipped in (1, 10, 100, 1000) or self.skipped % 5000 == 0:
+            self.log.warning("fp16: %s, step skipped (layer %d, step %d; %d skipped so far)", what, l, self.step, self.skipped)
+        if self.skip_run[l] > 200:
+            raise NonFinite("%s for %d steps in a row at step %d (layer %d)" % (what, self.skip_run[l], self.step, l))
+
     def _fp16_update(self, l, loss, t):
         """Loss-scaled backward and step. A step whose gradients overflow is skipped and the scale is lowered (normal for fp16);
         only a long unbroken run of skipped steps is treated as a failure."""
@@ -207,16 +216,9 @@ class Trainer:
         sc.unscale_(opt)
         gn = torch.nn.utils.clip_grad_norm_(self.students[l].parameters(), t["grad_clip"] or 1e9)
         if torch.isfinite(gn):
-            self.skip_run = 0
+            self.skip_run[l] = 0
         else:
-            self.skipped += 1
-            self.skip_run += 1
-            if self.skipped in (1, 10, 100, 1000):
-                self.log.warning("fp16: gradient overflow, step skipped and loss scale lowered (layer %d, step %d; %d skipped so far)",
-                                 l, self.step, self.skipped)
-            if self.skip_run > 200:
-                raise NonFinite("gradient is NaN/Inf for %d steps in a row at step %d (layer %d) even after lowering the loss scale"
-                                % (self.skip_run, self.step, l))
+            self._note_skip(l, "gradient overflow (loss scale lowered)", t)
         sc.step(opt)       # skips the update by itself if unscale_ found inf/NaN
         sc.update()
 
@@ -243,6 +245,9 @@ class Trainer:
                 if poison:
                     loss = loss * float("nan")
                 if not torch.isfinite(loss):
+                    if self.scalers:          # fp16: one overflowing batch is skipped; only a long unbroken run (or NaN weights) is a failure
+                        self._note_skip(l, "loss is NaN/Inf", t)
+                        break
                     raise NonFinite("loss is NaN/Inf at step %d (layer %d)" % (self.step, l))
                 self.opts[l].zero_grad(set_to_none=True)
                 if self.scalers:
@@ -359,8 +364,11 @@ class Trainer:
             st, obj = self.sess.latest_valid()
             if obj is None:
                 raise Diverged("NaN before any checkpoint could be restored")
+            bad_samples, bad_step = self.samples, self.step
             self._restore(obj)
             self.nan_retries = keep
+            self.nan_progress_from = bad_step + 200       # the retry counter is cleared only after this much progress past the failure
+            self.samples = max(self.samples, bad_samples) + self.bs * keep   # never replay the batch that just failed
             self.lr = max(self.cfg["train"]["min_lr"], self.lr * rc["lr_backoff"])
             self.log.warning("NaN/Inf: rolled back to step %d, lr -> %.2e (retry %d/%d)", st, self.lr, keep, rc["max_nan_retries"])
             self.sess.journal("nan_rollback", to_step=st, lr=self.lr, retry=keep)
@@ -462,7 +470,8 @@ class Trainer:
                 try:
                     self.inj.maybe_crash(self.step)
                     lr, losses = self.train_step()
-                    self.nan_retries = 0 if self.step % 10 == 9 else self.nan_retries
+                    if self.nan_retries and self.step >= getattr(self, "nan_progress_from", 0):
+                        self.nan_retries = 0
                 except (KeyboardInterrupt, SystemExit):
                     raise
                 except Exception as e:

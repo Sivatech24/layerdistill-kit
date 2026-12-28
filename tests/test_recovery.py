@@ -238,3 +238,43 @@ def test_legacy_wikitext_name_is_mapped_and_export_without_training_is_clear(tmp
     assert LEGACY_DATASETS["wikitext"] == "Salesforce/wikitext"
     s = make(tmp_path)
     assert main(["export", s.path, str(tmp_path / "x.pt")]) == 1
+
+
+def _bad_batch(monkeypatch, lo, hi):
+    """A DATA-dependent failure (the same batch always overflows) - the case that looped forever on a real run."""
+    orig = Trainer._forward_loss
+
+    def bad(self, l, x):
+        out = orig(self, l, x)
+        return out * float("nan") if lo <= self.samples < hi else out
+    monkeypatch.setattr(Trainer, "_forward_loss", bad)
+
+
+def test_bad_batch_is_not_replayed_after_rollback(tmp_path, monkeypatch):
+    """Rollback must move past the failing batch and keep counting retries; before the fix it replayed the batch forever."""
+    s = make(tmp_path, **{"train.batch_size": 2})
+    _bad_batch(monkeypatch, 46, 48)                       # step 23
+    assert run_inproc(s, monkeypatch) == 0
+    assert len(events(s, "nan_rollback")) == 1
+    assert s.read_state()["status"] == "completed"
+
+
+def test_deterministic_nan_gives_up_instead_of_looping(tmp_path, monkeypatch):
+    s = make(tmp_path, **{"train.batch_size": 2, "recovery.max_nan_retries": 3})
+    _bad_batch(monkeypatch, 40, 10 ** 9)                  # everything from here on is bad
+    assert run_inproc(s, monkeypatch) == 65
+    assert len(events(s, "nan_rollback")) == 3 and s.read_state()["status"] == "failed"
+
+
+def test_fp16_skips_a_bad_batch_without_rollback(tmp_path, monkeypatch):
+    s = make(tmp_path, **{"train.batch_size": 2, "train.amp": "fp16"})
+    _bad_batch(monkeypatch, 46, 48)
+    assert run_inproc(s, monkeypatch) == 0
+    assert events(s, "nan_rollback") == [] and s.read_state()["status"] == "completed"
+
+
+def test_fp16_layer_with_nan_weights_is_detected(tmp_path, monkeypatch):
+    s = make(tmp_path, **{"train.batch_size": 2, "train.amp": "fp16", "recovery.max_nan_retries": 1,
+                       "stop.max_steps": 260, "session.eval_every": 100, "session.ckpt_every": 100})
+    _bad_batch(monkeypatch, 0, 10 ** 9)
+    assert run_inproc(s, monkeypatch) == 65

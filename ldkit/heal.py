@@ -236,7 +236,7 @@ def heal(sess, layers=None, steps=3000, minutes=None, lr=2e-4, bs=2, which="best
         smooth = float(loss.detach()) if smooth is None else 0.98 * smooth + 0.02 * float(loss.detach())
         if step % 25 == 0:
             out("heal step %d/%d  loss %.4f (avg %.4f)  lr %.2e  scale %.0f  skipped %d  %.1f min"
-                % (step, steps, float(loss), smooth, cur, scaler.get_scale(), skipped, (time.time() - t0) / 60))
+                % (step, steps, float(loss.detach()), smooth, cur, scaler.get_scale(), skipped, (time.time() - t0) / 60))
         if step % eval_every == 0 or step == steps:
             for m in studs.values():
                 m.eval()
