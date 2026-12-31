@@ -324,9 +324,7 @@ def evaluate(teacher, student, ids, old_idx, bs, device, autocast=True):
     for i in range(0, len(ids), bs):
         x = ids[i:i + bs].long().to(device)
         tx = old_idx[x] if old_idx is not None else x
-        tl = teacher(input_ids=tx, use_cache=False).logits.float()
-        if old_idx is not None:
-            tl = tl.index_select(-1, _keep_idx(old_idx, tl.device))
+        tl = teacher_out(teacher, tx, old_idx)[0].float()
         with torch.autocast(backends.torch_type(device), dtype=torch.float16, enabled=autocast):
             sl = student(input_ids=x, use_cache=False).logits.float()
         if not torch.isfinite(sl).all():
@@ -342,6 +340,27 @@ def evaluate(teacher, student, ids, old_idx, bs, device, autocast=True):
 
 
 _KEEP = {}
+_HEAD = {}
+
+
+def teacher_out(teacher, tx, old_idx, hidden=False):
+    """Teacher logits restricted to the kept vocabulary (+ hidden states if asked).  With a pruned vocabulary only the kept rows of the
+    output layer are multiplied, which skips about a fifth of the teacher's compute and the 150k-wide logits tensor."""
+    head = teacher.get_output_embeddings()
+    base = getattr(teacher, "model", None)
+    fast = (old_idx is not None and base is not None and head is not None and getattr(head, "bias", None) is None
+            and not getattr(teacher.config, "final_logit_softcapping", None))
+    if fast:
+        o = base(input_ids=tx, use_cache=False, output_hidden_states=hidden)
+        k = (id(head.weight), id(old_idx))
+        if k not in _HEAD:
+            _HEAD[k] = head.weight.index_select(0, old_idx).detach()
+        return F.linear(o.last_hidden_state, _HEAD[k]), (o.hidden_states if hidden else None)
+    o = teacher(input_ids=tx, use_cache=False, output_hidden_states=hidden)
+    lg = o.logits
+    if old_idx is not None:
+        lg = lg.index_select(-1, old_idx)
+    return lg, (o.hidden_states if hidden else None)
 
 
 def _keep_idx(old_idx, device):
@@ -352,7 +371,7 @@ def _keep_idx(old_idx, device):
 
 
 def shrink(work, model=None, layers=14, pick="loss", vocab=None, data=("wikitext103",), n_seq=40000, seq_len=512, bs=4, accum=2,
-           lr=1e-4, steps=20000, minutes=None, warmup=200, eval_every=500, ckpt_every=500, device="auto", w_kl=1.0, w_ce=0.1, w_hid=1.0,
+           lr=None, steps=None, minutes=None, warmup=200, eval_every=500, ckpt_every=500, device="auto", w_kl=1.0, w_ce=0.1, w_hid=1.0,
            temperature=2.0, export_dir=None, eval_windows=48, pick_windows=24, grad_clip=1.0, out=print):
     """The whole pipeline in one resumable call.  Returns the result dict (also written to `work`/result.json)."""
     t0 = time.time()
@@ -361,7 +380,7 @@ def shrink(work, model=None, layers=14, pick="loss", vocab=None, data=("wikitext
     fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s"))
     log.addHandler(fh)
     log.setLevel(logging.INFO)
-    _out = out
+    _out = out if out is not print else (lambda m: print(m, flush=True))
 
     def out(msg):
         _out(msg)
@@ -371,10 +390,16 @@ def shrink(work, model=None, layers=14, pick="loss", vocab=None, data=("wikitext
         with open(cfg_path) as f:
             plan = json.load(f)
         out("resuming the plan in %s" % cfg_path)
+        for k_, v_ in (("lr", lr), ("steps", steps)):                # values given on the command line win over the saved plan
+            if v_ is not None and plan.get(k_) != v_:
+                out("  %s: %s -> %s" % (k_, plan.get(k_), v_))
+                plan[k_] = v_
+        with open(cfg_path, "w") as f:
+            json.dump(plan, f, indent=1)
     else:
         if not model:
             raise LDKitError("--model is required for a new work folder")
-        plan = dict(model=model, layers=layers, pick=pick, vocab=vocab, data=list(data), n_seq=n_seq, seq_len=seq_len, lr=lr, steps=steps,
+        plan = dict(model=model, layers=layers, pick=pick, vocab=vocab, data=list(data), n_seq=n_seq, seq_len=seq_len, lr=lr or 1e-4, steps=steps or 20000,
                     w_kl=w_kl, w_ce=w_ce, w_hid=w_hid, temperature=temperature, bs=bs, accum=accum, eval_windows=eval_windows,
                     pick_windows=pick_windows)
         with open(cfg_path, "w") as f:
@@ -492,10 +517,7 @@ def shrink(work, model=None, layers=14, pick="loss", vocab=None, data=("wikitext
                 x = tr[torch.randint(0, n_tr, (plan["bs"],), generator=g)].long().to(dev)
                 tx = old_idx[x] if old_idx is not None else x
                 with torch.no_grad():
-                    to = teacher(input_ids=tx, use_cache=False, output_hidden_states=True)
-                    tl = to.logits
-                    if old_idx is not None:
-                        tl = tl.index_select(-1, old_idx)
+                    tl, ths = teacher_out(teacher, tx, old_idx, hidden=True)
                     tlp = F.log_softmax(tl.float() / T, -1)
                     del tl
                 with torch.autocast(ttype, dtype=torch.float16):
@@ -505,10 +527,10 @@ def shrink(work, model=None, layers=14, pick="loss", vocab=None, data=("wikitext
                 ce = F.cross_entropy(slog[:, :-1].reshape(-1, slog.size(-1)), x[:, 1:].reshape(-1))
                 hid = 0.0
                 for j, tj in enumerate(teacher_n_mapped):
-                    hid = hid + (1 - F.cosine_similarity(so.hidden_states[j + 1].float(), to.hidden_states[tj].float(), dim=-1).mean())
+                    hid = hid + (1 - F.cosine_similarity(so.hidden_states[j + 1].float(), ths[tj].float(), dim=-1).mean())
                 hid = hid / len(teacher_n_mapped)
                 loss = (plan["w_kl"] * kl + plan["w_ce"] * ce + plan["w_hid"] * hid) / plan["accum"]
-                del so, to, slog, tlp
+                del so, ths, slog, tlp
                 if not torch.isfinite(loss):
                     bad = True
                     break
@@ -537,7 +559,7 @@ def shrink(work, model=None, layers=14, pick="loss", vocab=None, data=("wikitext
             smooth = tot if smooth is None else 0.98 * smooth + 0.02 * tot
             if step % 25 == 0:
                 out("step %d/%d  loss %.4f (avg %.4f)  kl %.3f ce %.3f hid %.3f  lr %.2e  scale %.0f  skipped %d  %.1f min"
-                    % (step, plan["steps"], tot, smooth, float(kl), float(ce), float(hid), cur, scaler.get_scale(), skipped, (time.time() - t0) / 60))
+                    % (step, plan["steps"], tot, smooth, float(kl.detach()), float(ce.detach()), float(hid.detach()), cur, scaler.get_scale(), skipped, (time.time() - t0) / 60))
             if step % eval_every == 0 or step == plan["steps"]:
                 student.eval()
                 k_, ns_, nt_ = evaluate(teacher, student, ev, old_idx, 4, dev)
@@ -549,6 +571,9 @@ def shrink(work, model=None, layers=14, pick="loss", vocab=None, data=("wikitext
                     _save_atomic({"student": {k: v.half() if v.is_floating_point() else v for k, v in _cpu_sd(student).items()}, "step": step, "kl": k_}, best_p)
             if step % ckpt_every == 0:
                 checkpoint()
+    except KeyboardInterrupt:                             # Ctrl-C and the notebook's stall guard end here: checkpoint, export the best weights
+        reason = "interrupted"
+        out("WARNING interrupted: saving and exporting the best weights")
     except LDKitError as e:                               # a diverged run still exports the best weights it had
         reason = "stopped early: %s" % e
         out("WARNING " + reason)

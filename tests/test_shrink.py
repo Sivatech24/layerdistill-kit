@@ -67,3 +67,37 @@ def test_a_broken_data_source_is_skipped_when_another_works(tmp_path):
     msgs = []
     pool = build_pool(AutoTokenizer.from_pretrained(mp), ["file:/nonexistent/x.txt", "file:" + text], 20, 32, msgs.append)
     assert pool.shape[1] == 32 and any("skipped" in m for m in msgs)
+
+
+def test_fast_teacher_head_matches_the_full_logits(tmp_path):
+    from ldkit.shrink import _load_lm, teacher_out
+    mp, _ = _folder(tmp_path)
+    T = _load_lm(mp, torch.float32, "cpu")
+    idx = torch.tensor(list(range(0, 300, 2)))
+    x = torch.randint(0, 300, (2, 12))
+    fast, hs = teacher_out(T, x, idx, hidden=True)
+    full = T(input_ids=x, use_cache=False).logits.index_select(-1, idx)
+    assert torch.allclose(fast, full, atol=1e-4) and len(hs) == T.config.num_hidden_layers + 1
+
+
+def test_resume_applies_a_new_learning_rate(tmp_path):
+    from ldkit.shrink import shrink
+    mp, text = _folder(tmp_path)
+    work = str(tmp_path / "w2")
+    kw = dict(device="cpu", out=lambda m: None)
+    shrink(work, mp, layers=2, pick="uniform", vocab=290, data=("file:" + text,), n_seq=40, seq_len=32, bs=2, accum=1, steps=4, eval_every=2,
+            ckpt_every=2, eval_windows=4, pick_windows=4, lr=1e-3, **kw)
+    shrink(work, steps=6, lr=5e-4, **kw)
+    assert json.load(open(os.path.join(work, "shrink.json")))["lr"] == 5e-4
+
+
+def test_ctrl_c_saves_and_still_exports_the_best_weights(tmp_path):
+    from ldkit.shrink import shrink
+    mp, text = _folder(tmp_path)
+
+    def out(m):
+        if m.startswith("eval step"):
+            raise KeyboardInterrupt
+    res = shrink(str(tmp_path / "w3"), mp, layers=2, pick="uniform", vocab=290, data=("file:" + text,), n_seq=40, seq_len=32, bs=2, accum=1, steps=20,
+                 eval_every=2, ckpt_every=2, device="cpu", eval_windows=4, pick_windows=4, out=out)
+    assert res["stopped"] == "interrupted" and res["export_check_top1"] > 0.95
