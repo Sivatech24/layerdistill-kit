@@ -190,6 +190,14 @@ def cmd_heal(a):
     return 0
 
 
+def cmd_shrink(a):
+    from .shrink import shrink
+    res = shrink(a.work, a.model, a.layers, a.pick, a.vocab, tuple(x for x in a.data.split(",") if x), a.n_seq, a.seq, a.bs, a.accum, a.lr, a.steps,
+                 a.minutes, eval_every=a.eval_every, ckpt_every=a.ckpt_every, device=a.device or "auto", export_dir=a.out,
+                 w_kl=a.w_kl, w_ce=a.w_ce, w_hid=a.w_hid, temperature=a.temperature)
+    return 0 if res.get("export_check_top1", 0) > 0.95 else 1
+
+
 def cmd_pack(a):
     from .pack import pack
     paths = list(a.paths)
@@ -387,6 +395,28 @@ def build_parser():
     p.add_argument("--eval-every", type=int, default=250)
     p.add_argument("--which", choices=("best", "latest"), default="best", help="start from these independently trained students")
     p.add_argument("--fresh", action="store_true", help="ignore an existing healed.ldck")
+    p = add("shrink", cmd_shrink, "distil a smaller plain-HF student (fewer layers, optionally a pruned vocabulary) from a teacher; resumable")
+    p.add_argument("work", help="work folder (created, or resumed if it exists)")
+    p.add_argument("--model", help="teacher: Hugging Face id or local folder (needed for a new work folder)")
+    p.add_argument("--layers", type=int, default=14, help="how many teacher layers the student keeps (default 14)")
+    p.add_argument("--pick", choices=("loss", "uniform"), default="loss", help="loss = drop the layer whose removal hurts least, one at a time")
+    p.add_argument("--vocab", type=int, help="keep only the first N byte-level BPE tokens (+ special tokens), e.g. 32000")
+    p.add_argument("--data", default="wikitext103", help="comma list of wikitext103, wikitext2, fineweb-edu, file:PATH (mixed evenly)")
+    p.add_argument("--n-seq", type=int, default=40000, help="training windows")
+    p.add_argument("--seq", type=int, default=512, help="window length in tokens")
+    p.add_argument("--bs", type=int, default=4)
+    p.add_argument("--accum", type=int, default=2, help="gradient accumulation steps")
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--steps", type=int, default=20000)
+    p.add_argument("--minutes", type=float, help="stop after this many minutes (best weights are exported)")
+    p.add_argument("--eval-every", type=int, default=500)
+    p.add_argument("--ckpt-every", type=int, default=500)
+    p.add_argument("--w-kl", type=float, default=1.0)
+    p.add_argument("--w-ce", type=float, default=0.1)
+    p.add_argument("--w-hid", type=float, default=1.0)
+    p.add_argument("--temperature", type=float, default=2.0)
+    p.add_argument("--device")
+    p.add_argument("--out", help="export folder (default WORK/model)")
     p = add("pack", cmd_pack, "build a standalone hybrid model folder (config, weights, tokenizer, loader code) for transformers")
     p.add_argument("paths", nargs="+", metavar="SESSION... OUT",
                    help="one or more session folders (same teacher, different converted layers: their students are merged into ONE model), "
